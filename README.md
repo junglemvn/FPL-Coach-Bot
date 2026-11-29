@@ -83,8 +83,8 @@ reports/public/
   model_results.json       Selected forecast evaluation
   squad_results.json       Selected replay results and GW11 recommendation
 docs/
-  fpl_rules.md                 Scoring definitions and target policy
-  fpl_collection_learning.md   Collection commands and table definitions
+  fpl_rules.md             Scoring definitions and target policy
+  fpl_collection_learning.md  Collection commands and table definitions
 logos/                     Club emblems used by the analysis
 .vscode/extensions.json    Optional editor recommendations
 requirements.txt          Python dependencies
