@@ -1,5 +1,6 @@
 # Local data and model artifacts
 /data/
+/screenshots/
 /epl-premier-league-dataset/
 /complete-football-analytics-main/
 *.pkl
@@ -13,10 +14,14 @@
 
 # Environments, credentials and caches
 .venv/
+.venv-telegram/
 venv/
 .env
 .env.*
 !.env.example
+.pgpass
+*.pgpass
+/.aws/
 __pycache__/
 *.py[cod]
 *.command
@@ -60,6 +65,35 @@ __pycache__/
 !/src/squad_assessment.py
 !/src/fpl_manager.py
 !/src/public_squad_report.py
+
+# Deployment runtime
+!/src/boosting_experiments.py
+!/src/boosting_features.py
+!/src/fpl_availability.py
+!/src/fpl_final_pipeline.py
+!/src/fpl_followup_diagnostics.py
+!/src/fpl_forecast_context.py
+!/src/fpl_forecast_exports.py
+!/src/fpl_postgres.py
+!/src/fpl_rolling_forecasts.py
+!/src/incremental_fpl.py
+!/src/pipeline.py
+!/src/pipeline_checks.py
+!/src/pipeline_features.py
+!/src/pipeline_inputs.py
+!/src/pipeline_store.py
+!/src/postgres_manager_store.py
+!/src/postgres_pipeline_inputs.py
+!/src/refresh_fpl.py
+!/src/refresh_fpl_incremental.py
+!/src/telegram_advice.py
+!/src/telegram_screenshot.py
+
+# Local manager data and credentials
+/config/*
+!/config/pipeline.local.json
+!/config/fpl_telegram_reader.sql
+!/config/fpl_refresh_incremental_grants.sql
 
 # Public documentation
 /docs/*

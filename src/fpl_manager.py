@@ -21,7 +21,7 @@ def selling_price(bought, current):
 
 @dataclass(frozen=True)
 class ManagerState:
-    purchases: tuple[tuple[int, int], ...]
+    purchases: tuple[tuple[int, int | None], ...]
     bank: int
     free_transfers: int
 
@@ -47,7 +47,7 @@ def legal_formation(positions):
     )
 
 
-def _decision_inputs(roster, forecast, source, state, week, hold_only):
+def _decision_inputs(roster, forecast, source, state, week, hold_only, selling_prices):
     rows = roster.sort_values("fpl_player_id").set_index("fpl_player_id", verify_integrity=True)
     if rows.empty or not rows.position.isin(POSITION_COUNTS).all():
         raise ValueError("Forecast roster has invalid positions")
@@ -74,13 +74,23 @@ def _decision_inputs(roster, forecast, source, state, week, hold_only):
     ):
         raise ValueError("Invalid holdings, bank, transfer balance or missing owned player")
     rows["owned"] = rows.index.isin(ownership)
+    if selling_prices is not None and (state is None or set(selling_prices) != set(ownership)
+                                      or any(type(price) is not int or price <= 0 for price in selling_prices.values())):
+        raise ValueError("Selling prices must be positive whole tenths for every held player")
     if state is None:
         spend = rows.price_tenths.astype(int)
         budget, transfer_limit = INITIAL_BUDGET, 15
     else:
         spend = rows.price_tenths.astype(int).copy()
-        for player_id, bought in ownership.items():
-            spend.at[player_id] = selling_price(bought, spend.at[player_id])
+        if selling_prices is not None:
+            for player_id, price in selling_prices.items():
+                spend.at[player_id] = price
+        else:
+            for player_id, bought in ownership.items():
+                if bought is not None:
+                    spend.at[player_id] = selling_price(bought, spend.at[player_id])
+                elif not hold_only:
+                    raise ValueError("Transfer advice requires known purchase or selling prices")
         budget = state.bank + spend.loc[rows.owned].sum()
         transfer_limit = 0 if hold_only else min(1, state.free_transfers)
 
@@ -224,10 +234,10 @@ def _check_lineups(lineup, variant):
 
 
 def solve_origin(roster, forecast, source, week, variant, state=None, hold_only=False,
-                 time_limit=30):
+                 time_limit=30, *, selling_prices=None):
     """Return a legal origin decision and its new immutable manager state."""
     rows, weekly, ownership, spend, budget, limit = _decision_inputs(
-        roster, forecast, source, state, week, hold_only,
+        roster, forecast, source, state, week, hold_only, selling_prices,
     )
     problem = _problem(rows, weekly, spend, budget, limit, variant)
     solution, stages = _optimise(problem, state is None, hold_only, time_limit)
@@ -241,7 +251,8 @@ def solve_origin(roster, forecast, source, week, variant, state=None, hold_only=
     purchases = {player: ownership.get(player, int(rows.at[player, "price_tenths"]))
                  for player in sorted(picked)}
     bought = int(rows.loc[list(incoming), "price_tenths"].sum())
-    sold = sum(selling_price(ownership[player], rows.at[player, "price_tenths"])
+    sold = sum(selling_prices[player] if selling_prices is not None
+               else selling_price(ownership[player], rows.at[player, "price_tenths"])
                for player in outgoing)
     bank = int((INITIAL_BUDGET if state is None else state.bank) + sold - bought)
     moves = 0 if state is None else len(incoming)

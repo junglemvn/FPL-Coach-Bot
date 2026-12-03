@@ -1,0 +1,44 @@
+name: Verify frozen model download
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  verify-model:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download and verify the frozen v4 model pair
+        shell: bash
+        env:
+          FPL_MODEL_SIGNED_URL: ${{ secrets.FPL_MODEL_SIGNED_URL }}
+          FPL_MODEL_MANIFEST_SIGNED_URL: ${{ secrets.FPL_MODEL_MANIFEST_SIGNED_URL }}
+        run: |
+          model_dir=data/processed/modelling
+          model_path="$model_dir/fpl_frozen_availability_chance_v4.json"
+          manifest_path="$model_dir/fpl_frozen_availability_chance_v4_manifest.json"
+
+          download() {
+            local signed_url="$1" destination="$2" http_status
+            if [[ "$signed_url" != https://* ]]; then
+              printf 'Missing or invalid HTTPS download URL for %s\n' "${destination##*/}" >&2
+              return 1
+            fi
+            if ! http_status=$(curl --disable --silent --fail --globoff --proto '=https' \
+                --connect-timeout 10 --max-time 60 --output "$destination" \
+                --write-out '%{http_code}' --url "$signed_url") || [[ "$http_status" != 200 ]]; then
+              printf 'Download failed for %s\n' "${destination##*/}" >&2
+              return 1
+            fi
+          }
+
+          mkdir -p "$model_dir"
+          download "$FPL_MODEL_SIGNED_URL" "$model_path"
+          download "$FPL_MODEL_MANIFEST_SIGNED_URL" "$manifest_path"
+          sha256sum -c <<CHECKSUMS
+          1526532d24f656ecd321c2b3440cde84b204ac798724def708b0e12e51f8fa77  $model_path
+          07aa3acdf029f8aae27b0ccfbd590a29ecffd7dba2fd30ca59f489a3a322ce58  $manifest_path
+          CHECKSUMS

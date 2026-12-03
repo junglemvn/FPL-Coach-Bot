@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!requirements-runtime.lock
+!main.py
+!src/
+!src/*.py
+!config/
+!config/pipeline.local.json
+**/__pycache__/

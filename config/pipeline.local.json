@@ -1,0 +1,13 @@
+{
+  "season": "2026_2027",
+  "gameweek": 12,
+  "horizon": 4,
+  "selection": "fresh",
+  "policy": "max_expected",
+  "snapshot": "data/raw/fpl_forecast_snapshots/20261121T164521Z",
+  "history": "data/processed/fpl_eda_tables.pkl",
+  "raw_history_batch": "data/raw/fpl_api/2026_2027/20261110T210622560387Z",
+  "model_dir": "data/processed/modelling",
+  "runtime_dir": "data/pipeline",
+  "solver_time_limit": 30
+}

@@ -37,6 +37,14 @@ def source_path(path):
     return str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path)
 
 
+def capture_directory(root, season, capture_id):
+    """Resolve a capture on the worker's project-relative persistent archive."""
+    for value in (season, capture_id):
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", value):
+            raise ValueError(f"Invalid capture path component: {value!r}")
+    return Path(root) / "data" / "raw" / "fpl_api" / season / capture_id
+
+
 def create_session():
     """Reuse connections and retry errors."""
     session = requests.Session()  # HTTP connection pool
@@ -405,10 +413,10 @@ def select_player_ids(players, player_ids=None, limit=None, summary_only=False):
     return selected
 
 
-def run(season=DEFAULT_SEASON, player_ids=None, limit=None, summary_only=False):
+def run(season=DEFAULT_SEASON, player_ids=None, limit=None, summary_only=False, *, batch=None):
     """Collect requested player histories."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")  # Unique batch name
-    batch = ROOT / "data/raw/fpl_api" / season / stamp
+    batch = capture_directory(ROOT, season, stamp) if batch is None else Path(batch)
     batch.mkdir(parents=True)
     # Collection audit log
     manifest = {"season": season, "scope": "current_season_collection", "collector_version": 2, "started_at_utc": utc_now(),

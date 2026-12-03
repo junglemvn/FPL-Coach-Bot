@@ -1,0 +1,45 @@
+x-runtime: &runtime
+  build: .
+  image: fpl-worker:local
+  user: "${FPL_UID:-1000}:${FPL_GID:-1000}"
+  read_only: true
+  tmpfs:
+    - /tmp
+
+services:
+  refresh:
+    <<: *runtime
+    entrypoint: ["python", "-m", "src.refresh_fpl_incremental"]
+    command: ["--verify-runtime"]
+    environment:
+      DATABASE_URL: "${FPL_REFRESH_DATABASE_URL:-}"
+    volumes:
+      - type: bind
+        source: "${FPL_CAPTURE_DIR:-./data/raw/fpl_api}"
+        target: /app/data/raw/fpl_api
+        bind:
+          create_host_path: false
+  recommend:
+    <<: *runtime
+    entrypoint: ["python", "main.py"]
+    command: ["--help"]
+    environment:
+      DATABASE_URL: "${FPL_READER_DATABASE_URL:-}"
+    volumes:
+      - type: bind
+        source: "${FPL_CAPTURE_DIR:-./data/raw/fpl_api}"
+        target: /app/data/raw/fpl_api
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${FPL_MODEL_DIR:-./data/processed/modelling}"
+        target: /app/data/processed/modelling
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${FPL_RUN_DIR:-./data/pipeline}"
+        target: /app/data/pipeline
+        bind:
+          create_host_path: false
