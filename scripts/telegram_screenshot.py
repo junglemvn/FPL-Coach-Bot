@@ -14,6 +14,15 @@ from src.pipeline_inputs import timestamp
 from src.telegram_screenshot import validate_squad
 
 
+def screenshot_roster(tables):
+    keys = ["season", "fpl_team_id"]
+    players = tables["players"][[*keys, "fpl_player_id", "position", "web_name", "name"]]
+    teams = tables["teams"][[*keys, "short_name"]].rename(columns={"short_name": "team"})
+    return players.merge(teams, on=keys, how="left", validate="many_to_one").drop(
+        columns="season"
+    ).to_dict("records")
+
+
 def screenshot_advice(run_dir, manifest, saved, draft):
     week = saved["target_GW"]
     if draft["target_GW"] != week:
@@ -82,7 +91,7 @@ def main():
     manifest, saved, _, _ = verify_run(args.run_dir)
     if args.action == "roster":
         tables = pd.read_pickle(args.run_dir / "inputs/runtime_tables.pkl")
-        result = {"players": tables["players"][["fpl_player_id", "position", "web_name"]].to_dict("records"),
+        result = {"players": screenshot_roster(tables),
                   "target_GW": saved["target_GW"]}
     else:
         result = screenshot_advice(args.run_dir, manifest, saved, json.load(sys.stdin))

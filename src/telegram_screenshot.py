@@ -65,14 +65,16 @@ def validate_squad(players):
         raise ValueError("The screenshot squad must contain 2 GK, 5 DEF, 5 MID and 3 FWD.")
 
 
-def match_cards(cards, roster, *, allow_truncated=False):
+def _resolve_cards(cards, roster, *, allow_truncated):
     names = defaultdict(dict)
     for row in roster:
         key = name_key(row["web_name"])
         names[row["position"], key][row["fpl_player_id"]] = row
-    picked, issues = [], []
     for position, label, price in cards:
         key = name_key(label)
+        if not key:
+            yield None
+            continue
         candidates = names.get((position, key), {})
         if allow_truncated and len(key) >= 4 and label.rstrip(" |_'’").endswith(("...", "…")):
             candidates = {
@@ -87,9 +89,36 @@ def match_cards(cards, roster, *, allow_truncated=False):
             ):
                 candidates = names.get((position, "gross"), {})
         if len(candidates) == 1:
-            picked.append({**next(iter(candidates.values())), "selling_price": price})
+            yield {**next(iter(candidates.values())), "selling_price": price}
         else:
+            yield None
+
+
+def _unresolved_slot(position, label):
+    return {"position": position, "ocr_label": label, "fpl_player_id": None, "selling_price": None}
+
+
+def match_card_slots(cards, roster, *, allow_truncated=False):
+    """Preserve pitch order and leave unknown or conflicting identities unresolved."""
+    cards = list(cards)
+    resolved = list(_resolve_cards(cards, roster, allow_truncated=allow_truncated))
+    occurrences = Counter(player["fpl_player_id"] for player in resolved if player is not None)
+    return [
+        player if player is not None and occurrences[player["fpl_player_id"]] == 1
+        else _unresolved_slot(position, label)
+        for (position, label, _), player in zip(cards, resolved, strict=True)
+    ]
+
+
+def match_cards(cards, roster, *, allow_truncated=False):
+    cards = list(cards)
+    resolved = _resolve_cards(cards, roster, allow_truncated=allow_truncated)
+    picked, issues = [], []
+    for (position, label, _), player in zip(cards, resolved, strict=True):
+        if player is None:
             issues.append(f"{position} {label or '(blank)'}")
+        else:
+            picked.append(player)
     if issues or len(picked) != 15:
         detail = ", ".join(issues) or "the number of visible cards"
         raise ValueError(f"I could match {len(picked)} of 15 cards. Check {detail}. {SCREENSHOT_HINT}")
@@ -313,15 +342,31 @@ def _points_cards(api, read, width, height, tab_y):
     if formation[0][1] != 1 or not (3 <= defenders <= 5 and 2 <= midfielders <= 5 and 1 <= forwards <= 3):
         raise ValueError(POINTS_HINT)
 
-    for offset in ((.265, .291) if compact else (.291, .265)):
+    keeper_y = None
+    keeper_offsets = (.265, .291) if compact else (.291, .265)
+    for alternate, offset in enumerate(keeper_offsets):
         read(.5, offset)
+        if alternate and api.MeanTextConf() < 50:
+            continue
         keeper_text = [top for label, _, top, h in _word_boxes(api.GetTSVText(0))
                        if h >= .013 * width and sum(c.isalpha() for c in label) >= 2]
         if keeper_text:
+            keeper_y = median(keeper_text)
             break
-    else:
-        raise ValueError(POINTS_HINT)
-    keeper_y = median(keeper_text)
+    keeper_name_unreadable = keeper_y is None
+    if keeper_name_unreadable:
+        # The score strip can locate the keeper card when its name strip is unreadable.
+        score_offset = .295 if compact else .320
+        for margin in (0, .006):
+            read(.5, score_offset + margin, .060, .030)
+            scores = [top for label, x, top, h in _word_boxes(api.GetTSVText(0))
+                      if re.fullmatch(r"-?\d{1,2}", label) and abs(x / width - .5) < .04
+                      and .010 * width < h < .025 * width]
+            if len(scores) == 1 and api.MeanTextConf() >= 65:
+                keeper_y = scores[0] - (.034 if compact else .039) * width
+                break
+        if keeper_y is None:
+            raise ValueError(POINTS_HINT)
     # The four evenly spaced starter rows run from the keeper toward the bench heading.
     row_step = (bench_y - keeper_y) / ((3.64 if compact else 3.56) * width)
     start_offset = (keeper_y - tab_y) / width - (.004 if compact else .006)
@@ -331,6 +376,8 @@ def _points_cards(api, read, width, height, tab_y):
     for row, (position, count) in enumerate(formation):
         cards.extend((position, read(x, start_offset + row_step * row, .077, .029 if compact else .031), None)
                      for x in _pitch_centers(count, card_step))
+    if keeper_name_unreadable:
+        cards[0] = ("GK", "", None)
     cards.extend((position, read(x, bench_offset, .077, .028 if compact else .034), None)
                  for x, position in zip(bench_xs, bench, strict=True))
     return cards
