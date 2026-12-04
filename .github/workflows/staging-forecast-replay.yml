@@ -1,6 +1,17 @@
 name: Staging forecast replay
 
 on:
+  workflow_call:
+    inputs:
+      capture_id:
+        required: true
+        type: string
+      gameweek:
+        required: true
+        type: number
+      live:
+        type: boolean
+        default: true
   workflow_dispatch:
     inputs:
       capture_id:
@@ -36,36 +47,12 @@ jobs:
           python -m pip install -r requirements-runtime.lock
           python -m pip check
       - name: Download and verify the frozen model
-        shell: bash
         env:
-          FPL_MODEL_SIGNED_URL: ${{ secrets.FPL_MODEL_SIGNED_URL }}
-          FPL_MODEL_MANIFEST_SIGNED_URL: ${{ secrets.FPL_MODEL_MANIFEST_SIGNED_URL }}
-        run: |
-          model_dir=data/processed/modelling
-          model_path="$model_dir/fpl_frozen_availability_chance_v4.json"
-          manifest_path="$model_dir/fpl_frozen_availability_chance_v4_manifest.json"
-
-          download() {
-            local signed_url="$1" destination="$2" http_status
-            if [[ "$signed_url" != https://* ]]; then
-              printf 'Missing or invalid HTTPS download URL for %s\n' "${destination##*/}" >&2
-              return 1
-            fi
-            if ! http_status=$(curl --disable --silent --fail --globoff --proto '=https' \
-                --connect-timeout 10 --max-time 60 --output "$destination" \
-                --write-out '%{http_code}' --url "$signed_url") || [[ "$http_status" != 200 ]]; then
-              printf 'Download failed for %s\n' "${destination##*/}" >&2
-              return 1
-            fi
-          }
-
-          mkdir -p "$model_dir"
-          download "$FPL_MODEL_SIGNED_URL" "$model_path"
-          download "$FPL_MODEL_MANIFEST_SIGNED_URL" "$manifest_path"
-          sha256sum -c - <<CHECKSUMS
-          1526532d24f656ecd321c2b3440cde84b204ac798724def708b0e12e51f8fa77  $model_path
-          07aa3acdf029f8aae27b0ccfbd590a29ecffd7dba2fd30ca59f489a3a322ce58  $manifest_path
-          CHECKSUMS
+          FPL_SUPABASE_URL: ${{ secrets.FPL_SUPABASE_URL }}
+          FPL_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.FPL_SUPABASE_PUBLISHABLE_KEY }}
+          FPL_STORAGE_EMAIL: ${{ secrets.FPL_STORAGE_EMAIL }}
+          FPL_STORAGE_PASSWORD: ${{ secrets.FPL_STORAGE_PASSWORD }}
+        run: python -m scripts.restore_forecast_model
       - name: Restore the pinned capture from private Storage
         env:
           CAPTURE_ID: ${{ inputs.capture_id }}
@@ -75,12 +62,14 @@ jobs:
           FPL_STORAGE_EMAIL: ${{ secrets.FPL_STORAGE_EMAIL }}
           FPL_STORAGE_PASSWORD: ${{ secrets.FPL_STORAGE_PASSWORD }}
         run: python -m src.cloud_restore_capture --season 2026_2027 --capture-id "$CAPTURE_ID"
-      - name: Run and verify the forecast replay
+      - name: Run and verify the forecast
+        id: forecast
         shell: bash
         env:
           DATABASE_URL: ${{ secrets.FPL_FORECAST_DATABASE_URL }}
           CAPTURE_ID: ${{ inputs.capture_id }}
           TARGET_GW: ${{ inputs.gameweek }}
+          LIVE_FORECAST: ${{ inputs.live }}
         run: |
           if [[ -z "$DATABASE_URL" ]]; then
             echo 'Set the FPL_FORECAST_DATABASE_URL environment secret to the staging fpl_reader URI.' >&2
@@ -93,11 +82,13 @@ jobs:
 
           args=(--mode postgres --season 2026_2027 --gameweek "$TARGET_GW"
                 --capture-id "$CAPTURE_ID" --selection fresh
-                --require-history-through "$((TARGET_GW - 1))" --replay)
+                --require-history-through "$((TARGET_GW - 1))")
+          if [[ "$LIVE_FORECAST" != true ]]; then args+=(--replay); fi
           if ! python main.py check "${args[@]}" > "$RUNNER_TEMP/forecast-preflight.log" 2>&1; then
             if grep -qF 'Required event is unsettled, incomplete or inside the 24-hour delay' \
                 "$RUNNER_TEMP/forecast-preflight.log"; then
               echo 'Capture does not meet the settled-history cutoff for the target gameweek.' >&2
+              if [[ "$LIVE_FORECAST" == true ]]; then exit 0; fi
             else
               echo 'Forecast preflight failed. Check the capture, target deadline, frozen model, and staging reader access.' >&2
             fi
@@ -118,7 +109,9 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$verified"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Publish the verified bundle privately
+        if: steps.forecast.outputs.ready == 'true'
         shell: bash
         env:
           FPL_SUPABASE_URL: ${{ secrets.FPL_SUPABASE_URL }}

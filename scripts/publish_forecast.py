@@ -3,6 +3,7 @@
 import argparse
 from hashlib import sha256
 from io import BytesIO
+import json
 from pathlib import Path
 import re
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -14,7 +15,10 @@ from src.pipeline import verify_run
 
 
 def publish(run_dir):
-    _, result, _, _ = verify_run(run_dir)
+    manifest, result, _, _ = verify_run(run_dir)
+    capture_id = manifest["configuration"].get("capture_id")
+    if not isinstance(capture_id, str) or not re.fullmatch(r"[0-9]{8}T[0-9]{12}Z(?:_[a-z0-9]+)?", capture_id):
+        raise ValueError("Forecast must identify a committed capture.")
     run_id = run_dir.name
     if not re.fullmatch(r"[0-9]{8}T[0-9]{12}Z_[0-9a-f]{8}", run_id):
         raise ValueError("Invalid forecast run ID.")
@@ -44,6 +48,15 @@ def publish(run_dir):
                              f"/storage/v1/object/authenticated/{object_key}") as response:
             if sha256(response.content).hexdigest() != digest:
                 raise ValueError("Stored forecast failed checksum verification.")
+
+        kind = int(result["recommendation_type"] == "final_pre_deadline")
+        release = f"{capture_id}--{kind}--{run_id}.json"
+        receipt = json.dumps({"run_id": run_id, "sha256": digest, "gameweek": result["target_GW"]})
+        with storage.request(
+            "Publish release", "POST", f"/storage/v1/object/{bucket}/releases/{release}",
+            files={"file": (release, receipt, "application/json")}, headers={"x-upsert": "false"},
+        ):
+            pass
 
     print(f"Published GW{result['target_GW']} {object_key}")
     print(f"Bundle SHA-256: {digest}")

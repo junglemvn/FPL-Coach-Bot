@@ -41,7 +41,7 @@ def required_env(name):
 
 
 class CaptureStorage:
-    def __init__(self, session):
+    def __init__(self, session, *, bucket=None):
         self.session = session
         self.url = required_env("FPL_SUPABASE_URL").rstrip("/")
         url = urlsplit(self.url)
@@ -49,7 +49,7 @@ class CaptureStorage:
             (url.path, url.query, url.fragment)
         ):
             raise ValueError("FPL_SUPABASE_URL must be an HTTPS project origin.")
-        self.bucket = required_env("FPL_CAPTURE_BUCKET")
+        self.bucket = bucket or required_env("FPL_CAPTURE_BUCKET")
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", self.bucket):
             raise ValueError("Invalid capture bucket name.")
         self.session.headers["apikey"] = required_env("FPL_SUPABASE_PUBLISHABLE_KEY")

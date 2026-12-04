@@ -18,6 +18,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: fpl-staging
+    outputs:
+      capture_id: ${{ steps.target.outputs.capture_id }}
+      gameweek: ${{ steps.target.outputs.gameweek }}
     steps:
       - name: Check out the refresh code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -40,3 +43,15 @@ jobs:
           FPL_STORAGE_EMAIL: ${{ secrets.FPL_STORAGE_EMAIL }}
           FPL_STORAGE_PASSWORD: ${{ secrets.FPL_STORAGE_PASSWORD }}
         run: python -m src.cloud_refresh
+      - name: Find the next forecast target in the committed capture
+        id: target
+        run: python -m scripts.forecast_target
+  forecast:
+    needs: refresh
+    if: needs.refresh.outputs.gameweek != ''
+    uses: ./.github/workflows/staging-forecast-replay.yml
+    with:
+      capture_id: ${{ needs.refresh.outputs.capture_id }}
+      gameweek: ${{ fromJSON(needs.refresh.outputs.gameweek) }}
+      live: true
+    secrets: inherit
