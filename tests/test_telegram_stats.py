@@ -85,6 +85,7 @@ class TelegramStatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(response, r"(?im)^Actual points\s*:\s*48\s*$")
         self.assertIn("GW12 actual points: 7", response)
         self.assertIn("GW13 expected points: 3.40", response)
+        self.assertNotRegex(response.lower(), r"snapshot|captur")
 
     async def test_ambiguous_player_search_requires_a_player_id(self):
         response = await self.execute(self.player, "Casey")
@@ -102,6 +103,7 @@ class TelegramStatsTests(unittest.IsolatedAsyncioTestCase):
         response = await self.execute(self.rank)
 
         self.assertIn("Season points", response)
+        self.assertNotRegex(response.lower(), r"snapshot|captur")
         self.assert_in_order(response, "Ødegård", "Casey", "Taylor Quill")
         self.assertNotIn("Drew Vale", response)
         self.assertNotIn("expected points", response.lower())
