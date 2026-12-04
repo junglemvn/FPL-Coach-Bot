@@ -111,8 +111,9 @@ def run_helper(module: str, *args: str, payload=None):
         environment.pop("FPL_TELEGRAM_DATABASE_URL", None)
     if module == "scripts.telegram_screenshot":
         environment.pop("DATABASE_URL", None)
+    interpreter = environment.get("FPL_BOT_HELPER_PYTHON") or str(ROOT / ".venv/bin/python")
     result = subprocess.run(
-        [str(ROOT / ".venv/bin/python"), "-B", "-m", module, *args],
+        [interpreter, "-B", "-m", module, *args],
         cwd=ROOT, env=environment, capture_output=True, text=True, encoding="utf-8", check=True,
         input=json.dumps(payload) if payload is not None else None, timeout=40,
     )

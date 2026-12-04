@@ -1,0 +1,18 @@
+FROM python:3.11.4-slim-bookworm@sha256:17d62d681d9ecef20aae6c6605e9cf83b0ba3dc247013e2f43e1b5a045ad4901
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    FPL_BOT_HELPER_PYTHON=/usr/local/bin/python \
+    FPL_TESSDATA_DIR=/usr/share/tesseract-ocr/5/tessdata
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 libtesseract-dev tesseract-ocr-eng g++ pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+COPY requirements-runtime.lock requirements-telegram.txt ./
+RUN python -m pip install --no-cache-dir -r requirements-runtime.lock -r requirements-telegram.txt \
+    && python -m pip check \
+    && python -c 'import os, tesserocr; tesserocr.PyTessBaseAPI(path=os.environ["FPL_TESSDATA_DIR"], lang="eng").End()'
+COPY main.py telegram_bot.py ./
+COPY src ./src
+COPY scripts ./scripts
+RUN useradd --create-home --uid 10001 fpl
+USER fpl
+CMD ["python", "-m", "scripts.telegram_staging_worker"]

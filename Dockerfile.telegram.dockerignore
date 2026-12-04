@@ -1,0 +1,11 @@
+**
+!Dockerfile.telegram
+!requirements-runtime.lock
+!requirements-telegram.txt
+!main.py
+!telegram_bot.py
+!src/
+!src/*.py
+!scripts/
+!scripts/telegram_*.py
+**/__pycache__/
