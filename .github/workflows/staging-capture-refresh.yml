@@ -1,0 +1,40 @@
+name: Staging capture refresh
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fpl-staging-capture-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: fpl-staging
+    steps:
+      - name: Check out the refresh code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.11.4'
+      - name: Install the locked runtime
+        run: |
+          python -m pip install -r requirements-runtime.lock
+          python -m pip check
+      - name: Restore, archive and commit the staging capture
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          FPL_SUPABASE_URL: ${{ secrets.FPL_SUPABASE_URL }}
+          FPL_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.FPL_SUPABASE_PUBLISHABLE_KEY }}
+          FPL_CAPTURE_BUCKET: ${{ vars.FPL_CAPTURE_BUCKET }}
+          FPL_STORAGE_EMAIL: ${{ secrets.FPL_STORAGE_EMAIL }}
+          FPL_STORAGE_PASSWORD: ${{ secrets.FPL_STORAGE_PASSWORD }}
+        run: python -m src.cloud_refresh

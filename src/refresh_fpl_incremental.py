@@ -111,10 +111,12 @@ def read_database_baseline(season):
     return base[0], {(player_id, fixture_id): tuple(values) for player_id, fixture_id, *values in existing}
 
 
-def collect(season, *, audit_recent=False):
+def collect(season, *, audit_recent=False, restore_base=None):
     started = monotonic()
     base_capture_id, stored_rows = read_database_baseline(season)
     base_batch = capture_directory(ROOT, season, base_capture_id)
+    if restore_base is not None:
+        restore_base(base_batch)
     base, coverage = read_base(base_batch, season)
     previous_bootstrap, _ = verified_response(
         base_batch, successful_receipts(read_manifest(base_batch)), "bootstrap-static",

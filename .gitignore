@@ -69,6 +69,7 @@ __pycache__/
 # Deployment runtime
 !/src/boosting_experiments.py
 !/src/boosting_features.py
+!/src/cloud_refresh.py
 !/src/fpl_availability.py
 !/src/fpl_final_pipeline.py
 !/src/fpl_followup_diagnostics.py
@@ -99,6 +100,7 @@ __pycache__/
 /docs/*
 !/docs/fpl_rules.md
 !/docs/fpl_collection_learning.md
+!/docs/staging_capture_refresh.md
 
 # Public result summaries
 /reports/*
