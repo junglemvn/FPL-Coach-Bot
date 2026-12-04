@@ -118,3 +118,20 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$verified"
+      - name: Publish the verified bundle privately
+        shell: bash
+        env:
+          FPL_SUPABASE_URL: ${{ secrets.FPL_SUPABASE_URL }}
+          FPL_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.FPL_SUPABASE_PUBLISHABLE_KEY }}
+          FPL_CAPTURE_BUCKET: ${{ vars.FPL_CAPTURE_BUCKET }}
+          FPL_STORAGE_EMAIL: ${{ secrets.FPL_STORAGE_EMAIL }}
+          FPL_STORAGE_PASSWORD: ${{ secrets.FPL_STORAGE_PASSWORD }}
+          FPL_FORECAST_BUCKET: ${{ vars.FPL_FORECAST_BUCKET }}
+        run: |
+          shopt -s nullglob
+          manifests=(data/pipeline/runs/*/run_manifest.json)
+          if (( ${#manifests[@]} != 1 )); then
+            echo 'Expected exactly one verified forecast run.' >&2
+            exit 1
+          fi
+          python -m scripts.publish_forecast "${manifests[0]%/*}"
