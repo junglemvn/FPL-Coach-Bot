@@ -10,12 +10,15 @@ import sys
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat, InlineKeyboardButton,
+    InlineKeyboardMarkup, Update,
+)
 from telegram.constants import ChatType
 from telegram.error import InvalidToken, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
@@ -24,6 +27,7 @@ from src.telegram_advice import latest_advice
 from src.telegram_screenshot import (
     POSITIONS, SCREENSHOT_HINT, match_card_slots, name_key, read_screenshot, tenths, updates, validate_squad,
 )
+from src.telegram_stats import player, rank
 
 
 ROOT = Path(__file__).resolve().parent
@@ -101,7 +105,8 @@ async def start(
     if message is None:
         return
     text = (f"{SCREENSHOT_HINT} Review the preview, edit any player, then confirm to get advice. "
-            f"You can include \"{SCREENSHOT_EXAMPLE}\" in the caption.")
+            f"You can include \"{SCREENSHOT_EXAMPLE}\" in the caption.\n\n"
+            "Use /player followed by a name for stats, or /rank to see the points leaders.")
     if is_allowed(update, allowed_user_id):
         text += "\n\nUse /recommendation to see the verified saved FPL run."
     await message.reply_text(text)
@@ -113,7 +118,7 @@ def run_helper(module: str, *args: str, payload=None):
     environment.pop("MANAGER_DATABASE_URL", None)
     if module != "scripts.telegram_manager":
         environment.pop("FPL_TELEGRAM_DATABASE_URL", None)
-    if module == "scripts.telegram_screenshot":
+    if module in {"scripts.telegram_screenshot", "scripts.telegram_stats"}:
         environment.pop("DATABASE_URL", None)
     interpreter = environment.get("FPL_BOT_HELPER_PYTHON") or str(ROOT / ".venv/bin/python")
     result = subprocess.run(
@@ -591,14 +596,48 @@ async def revise_screenshot(update, context, *, run_dir, field=None):
     await reply_screenshot_preview(message, draft)
 
 
-async def report_connection(application: Application) -> None:
+async def report_connection(application: Application, *, config: BotConfig) -> None:
+    commands = [
+        BotCommand("start", "Help and screenshot instructions"),
+        BotCommand("player", "Find a player and see their FPL stats"),
+        BotCommand("rank", "Rank players by season, gameweek or expected points"),
+        BotCommand("edit", "Edit a player in your screenshot draft"),
+        BotCommand("confirm", "Confirm your squad and get advice"),
+        BotCommand("budget", "Set your available bank in millions"),
+        BotCommand("free_transfers", "Set your number of free transfers"),
+        BotCommand("sell", "Correct a player's selling price"),
+    ]
+    if config.manager_season is not None:
+        commands += [
+            BotCommand("squad", "View your linked squad"),
+            BotCommand("transfer", "View transfer advice for your linked squad"),
+        ]
+    owner_commands = [*commands, BotCommand("recommendation", "View the saved forecast recommendation")]
+    for menu, scope in (
+        (commands, BotCommandScopeAllPrivateChats()),
+        (owner_commands, BotCommandScopeChat(config.allowed_user_id)),
+    ):
+        try:
+            if not await application.bot.set_my_commands(menu, scope=scope):
+                LOGGER.warning("Telegram did not update the %s command menu", scope.type)
+        except TelegramError as error:
+            LOGGER.warning("Telegram command menu update failed (%s)", type(error).__name__)
     print(f"Connected to Telegram as @{application.bot.username}. Starting polling.", file=sys.stderr, flush=True)
 
 
 def build_application(config: BotConfig) -> Application:
-    application = Application.builder().token(config.token).post_init(report_connection).build()
+    # Railway replaces the polling process when it switches to a new verified run.
+    @lru_cache(maxsize=1)
+    def load_stats() -> dict:
+        return run_helper("scripts.telegram_stats", str(config.run_dir))
+
+    application = Application.builder().token(config.token).post_init(
+        partial(report_connection, config=config)
+    ).build()
     start_handler = partial(start, allowed_user_id=config.allowed_user_id)
     application.add_handler(CommandHandler("start", start_handler))
+    application.add_handler(CommandHandler("player", partial(player, load_stats=load_stats)))
+    application.add_handler(CommandHandler("rank", partial(rank, load_stats=load_stats)))
     recommendation_handler = partial(
         recommendation, allowed_user_id=config.allowed_user_id, run_dir=config.run_dir,
     )
