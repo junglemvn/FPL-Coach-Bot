@@ -52,10 +52,6 @@ def _available(value):
     return "unavailable" if value is None else str(value)
 
 
-def _snapshot(stats):
-    return f"Roster snapshot: {stats['roster_captured_at_utc']}"
-
-
 def _forecast_upcoming(stats):
     return datetime.now(timezone.utc) < datetime.fromisoformat(stats["deadline_utc"])
 
@@ -101,7 +97,6 @@ def _player_text(stats, query):
         lines.append(f"GW{target} expected points: {_expected_points(row)} · verified forecast")
     else:
         lines.append(f"GW{target} expected points unavailable. The saved forecast deadline has passed.")
-    lines.append(_snapshot(stats))
     return "\n".join(lines)
 
 
@@ -139,7 +134,7 @@ def _rank_text(stats, mode, week):
 
     eligible = [(score, row) for score, row in scores if score is not None]
     eligible.sort(key=lambda item: (-item[0], name_key(item[1]["name"]), item[1]["fpl_player_id"]))
-    lines = [heading, _snapshot(stats), ""]
+    lines = [heading, ""]
     if not eligible:
         lines.append("No current-roster players have points available for this ranking.")
     for index, (score, row) in enumerate(eligible[:10], 1):

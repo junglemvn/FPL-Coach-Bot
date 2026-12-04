@@ -213,7 +213,6 @@ def transfer_reply(saved: dict, *, advice_dir: Path) -> str:
     horizon = "–".join(f"GW{week}" for week in (weeks[0], weeks[-1])) if len(weeks) > 1 else f"GW{weeks[0]}"
     return "\n".join([
         f"GW{advice['target_GW']} · {status} · squad version {advice['state_version']}",
-        f"Roster capture: {advice['captured_at_utc']}",
         f"History through GW{advice['history_through_GW']}",
         "",
         f"Advice: {action}",
@@ -338,8 +337,7 @@ def screenshot_advice_text(saved, *, source_GW=None):
     horizon = f"GW{weeks[0]}–GW{weeks[-1]}" if len(weeks) > 1 else f"GW{weeks[0]}"
     source = "Screenshot squad" if source_GW is None else f"Screenshot GW{source_GW}"
     return (
-        f"{source} · Forecast {horizon}\n"
-        f"Market snapshot {saved['roster_captured_at_utc']}\n\n{advice}"
+        f"{source} · Forecast {horizon}\n\n{advice}"
         + ("\n\nCompared holding with up to one free transfer." if saved["compared"] else "")
     )
 

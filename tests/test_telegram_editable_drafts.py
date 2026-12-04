@@ -81,6 +81,25 @@ class ScreenshotSlotTests(unittest.TestCase):
             match_cards(duplicated, roster)
 
 
+class ScreenshotAdviceFormattingTests(unittest.TestCase):
+    def test_confirm_reply_omits_market_snapshot(self):
+        saved = {
+            "recommendation": {"transfers_in": [], "sold_tenths": 0, "bought_tenths": 0},
+            "compared": False,
+            "prices_missing": [],
+            "terms_missing": [],
+            "optimal": True,
+            "horizon_GWs": [16],
+            "roster_captured_at_utc": "2026-12-01T12:00:00Z",
+            "free_transfers": 1,
+        }
+        with patch.object(bot, "format_recommendation", return_value="Advice generated"):
+            response = bot.screenshot_advice_text(saved, source_GW=15)
+
+        self.assertIn("Screenshot GW15 · Forecast GW16", response)
+        self.assertNotRegex(response.lower(), r"snapshot|captur")
+
+
 class ScreenshotDraftTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.roster, self.cards = fixtures()
