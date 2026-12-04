@@ -70,6 +70,7 @@ __pycache__/
 !/src/boosting_experiments.py
 !/src/boosting_features.py
 !/src/cloud_refresh.py
+!/src/cloud_restore_capture.py
 !/src/fpl_availability.py
 !/src/fpl_final_pipeline.py
 !/src/fpl_followup_diagnostics.py

@@ -1,0 +1,120 @@
+name: Staging forecast replay
+
+on:
+  workflow_dispatch:
+    inputs:
+      capture_id:
+        description: Committed capture ID
+        required: true
+        type: string
+      gameweek:
+        description: Target gameweek
+        required: true
+        type: number
+        default: 14
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: fpl-staging
+    steps:
+      - name: Check out the forecast code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.11.4'
+      - name: Install the locked runtime
+        run: |
+          python -m pip install -r requirements-runtime.lock
+          python -m pip check
+      - name: Download and verify the frozen model
+        shell: bash
+        env:
+          FPL_MODEL_SIGNED_URL: ${{ secrets.FPL_MODEL_SIGNED_URL }}
+          FPL_MODEL_MANIFEST_SIGNED_URL: ${{ secrets.FPL_MODEL_MANIFEST_SIGNED_URL }}
+        run: |
+          model_dir=data/processed/modelling
+          model_path="$model_dir/fpl_frozen_availability_chance_v4.json"
+          manifest_path="$model_dir/fpl_frozen_availability_chance_v4_manifest.json"
+
+          download() {
+            local signed_url="$1" destination="$2" http_status
+            if [[ "$signed_url" != https://* ]]; then
+              printf 'Missing or invalid HTTPS download URL for %s\n' "${destination##*/}" >&2
+              return 1
+            fi
+            if ! http_status=$(curl --disable --silent --fail --globoff --proto '=https' \
+                --connect-timeout 10 --max-time 60 --output "$destination" \
+                --write-out '%{http_code}' --url "$signed_url") || [[ "$http_status" != 200 ]]; then
+              printf 'Download failed for %s\n' "${destination##*/}" >&2
+              return 1
+            fi
+          }
+
+          mkdir -p "$model_dir"
+          download "$FPL_MODEL_SIGNED_URL" "$model_path"
+          download "$FPL_MODEL_MANIFEST_SIGNED_URL" "$manifest_path"
+          sha256sum -c - <<CHECKSUMS
+          1526532d24f656ecd321c2b3440cde84b204ac798724def708b0e12e51f8fa77  $model_path
+          07aa3acdf029f8aae27b0ccfbd590a29ecffd7dba2fd30ca59f489a3a322ce58  $manifest_path
+          CHECKSUMS
+      - name: Restore the pinned capture from private Storage
+        env:
+          CAPTURE_ID: ${{ inputs.capture_id }}
+          FPL_SUPABASE_URL: ${{ secrets.FPL_SUPABASE_URL }}
+          FPL_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.FPL_SUPABASE_PUBLISHABLE_KEY }}
+          FPL_CAPTURE_BUCKET: ${{ vars.FPL_CAPTURE_BUCKET }}
+          FPL_STORAGE_EMAIL: ${{ secrets.FPL_STORAGE_EMAIL }}
+          FPL_STORAGE_PASSWORD: ${{ secrets.FPL_STORAGE_PASSWORD }}
+        run: python -m src.cloud_restore_capture --season 2026_2027 --capture-id "$CAPTURE_ID"
+      - name: Run and verify the forecast replay
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.FPL_FORECAST_DATABASE_URL }}
+          CAPTURE_ID: ${{ inputs.capture_id }}
+          TARGET_GW: ${{ inputs.gameweek }}
+        run: |
+          if [[ -z "$DATABASE_URL" ]]; then
+            echo 'Set the FPL_FORECAST_DATABASE_URL environment secret to the staging fpl_reader URI.' >&2
+            exit 1
+          fi
+          if [[ ! "$TARGET_GW" =~ ^([2-9]|[12][0-9]|3[0-8])$ ]]; then
+            echo 'Set gameweek to an integer between 2 and 38.' >&2
+            exit 1
+          fi
+
+          args=(--mode postgres --season 2026_2027 --gameweek "$TARGET_GW"
+                --capture-id "$CAPTURE_ID" --selection fresh
+                --require-history-through "$((TARGET_GW - 1))" --replay)
+          if ! python main.py check "${args[@]}" > "$RUNNER_TEMP/forecast-preflight.log" 2>&1; then
+            if grep -qF 'Required event is unsettled, incomplete or inside the 24-hour delay' \
+                "$RUNNER_TEMP/forecast-preflight.log"; then
+              echo 'Capture does not meet the settled-history cutoff for the target gameweek.' >&2
+            else
+              echo 'Forecast preflight failed. Check the capture, target deadline, frozen model, and staging reader access.' >&2
+            fi
+            exit 1
+          fi
+          if ! python main.py run "${args[@]}" --dry-run > "$RUNNER_TEMP/forecast-run.log" 2>&1; then
+            echo 'Forecast generation failed after preflight.' >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          manifests=(data/pipeline/runs/*/run_manifest.json)
+          if (( ${#manifests[@]} != 1 )); then
+            echo 'Expected exactly one forecast run on the fresh runner.' >&2
+            exit 1
+          fi
+          if ! verified=$(python main.py verify --run-dir "${manifests[0]%/*}" 2> "$RUNNER_TEMP/forecast-verify.log"); then
+            echo 'Forecast bundle verification failed.' >&2
+            exit 1
+          fi
+          printf '%s\n' "$verified"

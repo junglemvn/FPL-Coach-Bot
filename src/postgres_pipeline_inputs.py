@@ -47,7 +47,7 @@ def read_connection():
         raise PipelineError("B", f"PostgreSQL read failed ({code}). Check the reader connection and grants.", 2) from error
 
 
-def archived_players_for(history, tables, batch, manifest):
+def archived_players_for(history, tables, batch, manifest, *, restore_ancestor=None):
     roster = tables["current_players"]
     missing = set(history.fpl_player_id) - set(roster.fpl_player_id)
     ancestors = {batch.name}
@@ -57,6 +57,8 @@ def archived_players_for(history, tables, batch, manifest):
             raise ValueError("Cycle in the archived capture ancestry")
         ancestors.add(capture_id)
         ancestor = batch.parent / capture_id
+        if restore_ancestor is not None:
+            restore_ancestor(ancestor)
         manifest = read_manifest(ancestor)
         if manifest["season"] != batch.parent.name or manifest["status"] != "completed":
             raise ValueError(f"Invalid ancestor capture {capture_id}")
@@ -75,7 +77,7 @@ def archived_players_for(history, tables, batch, manifest):
     return roster
 
 
-def incremental_history(batch, manifest, tables, fixtures, bootstrap, origin):
+def incremental_history(batch, manifest, tables, fixtures, bootstrap, origin, *, restore_ancestor=None):
     staged = load_staged(batch, manifest)
     if staged["base_capture_id"] != manifest["base_capture_id"]:
         raise ValueError("Archived incremental receipt has an inconsistent base")
@@ -102,11 +104,11 @@ def incremental_history(batch, manifest, tables, fixtures, bootstrap, origin):
     history = pd.DataFrame(records)
     if history.empty:
         raise ValueError("The incremental capture has no settled results")
-    roster = archived_players_for(history, tables, batch, manifest)
+    roster = archived_players_for(history, tables, batch, manifest, restore_ancestor=restore_ancestor)
     return join_player_metadata(history, roster, tables["current_teams"])
 
 
-def archived_capture(batch, season):
+def archived_capture(batch, season, *, restore_ancestor=None):
     manifest = read_manifest(batch)
     if manifest["season"] != season or manifest["status"] != "completed":
         raise ValueError(f"Capture {batch.name} is incomplete or belongs to another season")
@@ -129,7 +131,9 @@ def archived_capture(batch, season):
             ref = schedule_receipt if name == "fixtures" else roster_receipt
             tables[f"current_{name}"]["retrieved_at_utc"] = timestamp(ref["retrieved_at_utc"])
             tables[f"current_{name}"]["source_file"] = ref["path"]
-        history = incremental_history(batch, manifest, tables, fixtures, bootstrap, origin)
+        history = incremental_history(
+            batch, manifest, tables, fixtures, bootstrap, origin, restore_ancestor=restore_ancestor,
+        )
         history_source = {"path": str(batch), "artifact_sha256": manifest["settled_results_sha256"],
                           "base_capture_id": manifest["base_capture_id"], "scope": "settled"}
     else:
