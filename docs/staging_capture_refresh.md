@@ -129,8 +129,4 @@ An upload failure prevents the database import. If the database rejects a
 capture after the upload, a ZIP may remain without a committed receipt. The next
 run selects its baseline from PostgreSQL and ignores uncommitted archives.
 
-After both runs pass, review their duration and timing relative to FPL
-deadlines. A proposed staging schedule is `0 5 * * *` (05:00 UTC, 10:00
-Almaty). Add it in a separate change and keep `workflow_dispatch` for
-recovery. Verify a scheduled run in staging before changing the production
-refresh cadence. [GitHub scheduled workflow events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+The staging refresh is configured with `0 5 * * *` (05:00 UTC, 10:00 Almaty) and retains `workflow_dispatch` for manual recovery. Confirm a successful scheduled run before changing the production refresh cadence. [GitHub scheduled workflow events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)

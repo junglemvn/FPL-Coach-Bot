@@ -1,147 +1,46 @@
-# FPL performance forecasting and squad selection
+# FPL Coach Bot
 
-An end-to-end research workflow for Fantasy Premier League: collect and validate football
-data, explore player and team performance, forecast player-fixture points, and select legal
-squads while managing transfers and budget.
+The Telegram bot helps Fantasy Premier League managers check player stats, compare fixtures and get lineup or transfer advice for their own squad. It uses saved FPL data, a four-gameweek XGBoost forecast and a squad optimizer.
 
-Preparation, exploratory analysis, historical model evaluation and a retrospective GW1–10
-manager replay are complete. The next stage is a database-backed application with automated
-updates and a Telegram interface.
+## Use the Telegram bot
 
-## Notebooks
+Open [@MyFPLCoachBot](https://t.me/MyFPLCoachBot) in Telegram and send `/start`.
 
-| Notebook | Content |
-|---|---|
-| [01 — Data preparation](notebooks/01_data_preparation.ipynb) | Schemas, missing values, duplicates, joins and scoring preparation |
-| [02 — Exploratory analysis](notebooks/02_eda.ipynb) | Player performance, positional patterns, team strength and ranking stability |
-| [03 — Splits and benchmarks](notebooks/03_data_split_and_benchmarks.ipynb) | Chronological partitions, information cutoffs and recent-five benchmarks |
-| [04 — Model results](notebooks/04_model_results.ipynb) | Forecast evaluation and subgroup diagnostics |
-| [05 — Squad results](notebooks/05_squad_results.ipynb) | Persistent squads, rolling decisions, retrospective scores and a GW11 recommendation |
+| What you want to do | How to do it |
+| --- | --- |
+| Import your squad | Send a full official FPL Transfers pitch as a photo or image file. The bot also supports the iPhone Points pitch for lineup advice. Review all 15 slots and correct any unmatched players before confirming. |
+| Fix an import | Use `/edit` to correct a player. Use `/budget`, `/free_transfers` and `/sell` to correct the amounts needed for transfer advice. |
+| Pick a lineup or compare a transfer | Use `/confirm` to get the starting XI, bench, captain and vice-captain. With confirmed financial inputs and a free transfer, the bot compares holding with up to one free move. |
+| Look up a player | Use `/player <name or FPL ID>` for stats and expected points when available. |
+| Compare players | Use `/rank season`, `/rank gw [number]`, or `/rank expected` for season points, gameweek points, or projected points. |
+| Review fixtures and standings | Use `/fixtures <club>` for the next three gameweeks and `/table` for Premier League standings. |
+| Read a linked squad | In deployments with manager linking enabled, use `/squad` for your confirmed squad and `/transfer` for advice tied to that exact squad version. |
+| Inspect the saved recommendation | `/recommendation` is available to the configured Telegram account. |
 
-The results notebooks run from the included JSON summaries. Preparation and EDA require
-local source data. Model training, tuned settings and fitted weights are not distributed;
-the published code covers collection, preparation, benchmarks and generic optimisation.
+A Points screenshot can supply the roster for lineup advice. Transfer comparisons need the bank, free transfers and each player's selling price. Importing a screenshot opens a draft. Confirming the draft returns advice in chat. Managers make transfers in FPL.
 
-## Data and forecasting
+## How it works
 
-The prepared history contains 113,260 player-fixture records from 2022/23–2025/26, plus
-6,562 collected records through GW10 of 2026/27. FPL supplies player, team, fixture and
-availability data. FotMob provides additional historical defensive statistics for the
-reviewed scoring adjustments.
+1. **Collect and archive.** The collection code pulls FPL player, club, fixture and match data, validates each capture and archives raw responses. The research also uses additional historical FotMob defensive data.
+2. **Store and restore.** Supabase PostgreSQL stores normalized season data and confirmed manager state. Private Supabase Storage holds capture archives, the frozen model and verified forecast bundles.
+3. **Forecast.** A checksum-pinned XGBoost model projects points across four gameweeks. The pipeline applies a history cutoff and verifies the saved run before publication.
+4. **Optimize.** The solver applies squad size, position, club and budget rules. It uses the forecast to select the XI, captain and bench, and to compare a transfer with holding when the required values are known.
+5. **Update and serve.** GitHub Actions schedules capture refresh at 05:00 UTC (10:00 Almaty) and calls the forecast workflow when it finds an eligible target gameweek. The Railway polling worker verifies each new release before serving it and retains its previous verified bundle when a refresh fails.
 
-Records retain season-scoped FPL player, team and fixture IDs. Historical official points
-remain in `P_off`; reviewed adjustments are stored separately in `P_adj`. Current-season
-official points are preserved. See [the scoring policy](docs/fpl_rules.md).
+## Repository guide
 
-Forecasts use eligible earlier player histories, team/opponent context, venue and dated
-availability. Results enter history after a conservative 24-hour delay. Archived status
-and playing chance are matched to the prediction boundary and applicable round. Historical
-deadlines use a first-kickoff-minus-24-hour proxy where official deadlines are unavailable.
+| Location | Contents |
+| --- | --- |
+| [telegram_bot.py](telegram_bot.py) | Telegram command routing, screenshot import and draft confirmation |
+| [src/](src/) · [scripts/](scripts/) | Collection, forecasting, optimization, Telegram helpers and release tools |
+| [supabase/](supabase/) · [config/](config/) | Database migrations, grants and runtime configuration |
+| [.github/workflows/](.github/workflows/) · [Dockerfile.telegram](Dockerfile.telegram) | Scheduled refresh and forecasting, plus the Railway worker image |
+| [tests/](tests/) | Automated checks for the public code |
+| [docs/](docs/) | [Capture setup](docs/staging_capture_refresh.md), [collection](docs/fpl_collection_learning.md), [scoring rules](docs/fpl_rules.md) and [research results](docs/research.md) |
+| [notebooks/](notebooks/) · [reports/public/](reports/public/) · [logos/](logos/) | Research notebooks, public result summaries and club emblems used in the analysis |
 
-The final forecasters were fitted on 2022/23–2024/25 and evaluated on the original 2025/26
-reserved partition with their parameters fixed:
-
-| Forecast | Player-fixtures | RMSE | MAE |
-|---|---:|---:|---:|
-| Frozen XGBoost | 29,747 | 1.9014 | 0.9604 |
-| Recent-five benchmark | 29,747 | 2.1182 | 1.0581 |
-
-The test season appeared in descriptive EDA but was excluded from predictive fitting and
-tuning. Later-collected statistics, approximate publication timing and historical scoring
-differences limit exact reconstruction of past information.
-
-## Rolling squad replay
-
-Six virtual managers combine three forecast sources with standard selection rules or a
-maximum of two starting defenders per club. Each starts with £100m and carries purchase
-prices, bank and holdings forward. A four-GW optimiser compares holding with one free
-transfer per deadline, then chooses legal lineups and captains. Realised scoring includes
-automatic substitutions and captain-to-vice fallback. No chips or paid transfers were used.
-
-| GW1–10 net points | Standard | Defender cap |
-|---|---:|---:|
-| Recent-five | 299 | 279 |
-| Frozen XGBoost | 307 | 367 |
-| Preseason start → XGBoost | 593 | 593 |
-
-The preseason-start policy uses verified prior-season performance for its opening forecast,
-then frozen XGBoost from GW2 onward. The sum of the archived weekly manager averages is
-563. That population includes chip users, and aggregate transfer-hit treatment is unverified.
-Different initial squads mean these results compare complete policies rather than isolate
-XGBoost's contribution. Standard lineups already met the defender cap; tied selections can
-produce different continuing paths. Ten retrospective weeks are development evidence.
-
-The saved GW11 recommendation remains unscored and retrospective. It is a transfer-feasible
-continuation, not a fresh draft or a claim of a whole-season optimum.
-
-## Repository structure
-
-```text
-notebooks/                 Preparation, EDA, benchmarks and public results
-src/                       Collection, analysis, benchmarks and generic squad optimisation
-reports/public/
-  model_results.json       Selected forecast evaluation
-  squad_results.json       Selected replay results and GW11 recommendation
-docs/
-  fpl_rules.md             Scoring definitions and target policy
-  fpl_collection_learning.md  Collection commands and table definitions
-logos/                     Club emblems used by the analysis
-.vscode/extensions.json    Optional editor recommendations
-requirements.txt          Python dependencies
-LICENSE                   MIT License
-```
-
-Raw API responses and prepared tables are stored locally:
-
-```text
-data/raw/fpl_api/<season>/<batch_utc>/
-  bootstrap-static.json
-  fixtures.json
-  element-summary/<player_id>.json
-  manifest.json
-data/processed/fpl_self_collected/<season>/<batch>/
-data/processed/fpl_tables.pkl
-data/processed/fpl_eda_tables.pkl
-```
-
-The external [source dataset](https://huggingface.co/datasets/Toibinguz/epl-premier-league-dataset)
-is referred to as `/epl-premier-league-dataset` and configured through `ARCHIVE_DIR` in
-Notebook 1. Datasets and fitted models are excluded from the repository.
-
-## Run the public reports
-
-Use Python 3.11 and run from the repository root:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-jupyter lab
-```
-
-Open `04_model_results.ipynb` or `05_squad_results.ipynb`. Both read the supplied public
-summaries without requiring the local datasets or fitted model. The selected tables and
-figures reproduce reporting outputs; they do not reproduce model training.
-
-Collection and preparation instructions are in [the collection guide](docs/fpl_collection_learning.md).
-`src/fpl_manager.py` contains reusable holdings, selling-price and rolling optimisation
-logic. `src/public_squad_report.py` exports selected fields from verified local review
-outputs into the public replay summary.
-
-## Next stage
-
-1. Connect collection, validation, forecasting and selection through one repeatable command
-2. Introduce PostgreSQL in Supabase for dated football records and per-user manager state
-3. Package the Python application with Docker and schedule data/prediction updates
-4. Add Telegram squad and transfer commands, followed by grounded LLM explanations
-
-Appearance/minutes forecasting remains a separate research experiment. Database integration,
-deployment and the Telegram application are planned.
+The public notebooks and result summaries can be explored without the live bot. Setup and evaluation details are in the [research guide](docs/research.md).
 
 ## License
 
-Copyright © 2026 Zhangir Bayanov.
-
-Original project code is available under the [MIT License](LICENSE). Third-party datasets
-and assets retain their own terms. This is an independent project, unaffiliated with
-Fantasy Premier League or the Premier League.
+Project code is available under the [MIT License](LICENSE). Third-party data and assets retain their own terms. FPL Coach Bot is independent of Fantasy Premier League and the Premier League.

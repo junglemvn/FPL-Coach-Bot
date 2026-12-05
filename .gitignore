@@ -97,11 +97,18 @@ __pycache__/
 !/config/fpl_telegram_reader.sql
 !/config/fpl_refresh_incremental_grants.sql
 
+# Local patch and editor exports
+/*.patch
+/*.diff
+/*.bak
+/*.orig
+
 # Public documentation
 /docs/*
 !/docs/fpl_rules.md
 !/docs/fpl_collection_learning.md
 !/docs/staging_capture_refresh.md
+!/docs/research.md
 
 # Public result summaries
 /reports/*
