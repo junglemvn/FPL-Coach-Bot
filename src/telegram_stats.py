@@ -8,11 +8,11 @@ from subprocess import SubprocessError
 
 from telegram.constants import ChatType
 
+from src.telegram_prompts import ask_for_value
 from src.telegram_screenshot import name_key
 
 
 LOGGER = logging.getLogger(__name__)
-PLAYER_USAGE = "Use /player <name or FPL player ID>. For example, /player Salah."
 RANK_USAGE = "Use /rank, /rank season, /rank gw [number], or /rank expected."
 UNAVAILABLE = "The saved player stats are temporarily unavailable."
 STATS_ERRORS = (OSError, SubprocessError, RuntimeError, ValueError, TypeError, KeyError)
@@ -149,7 +149,7 @@ async def player(update, context, *, load_stats):
         return
     query = " ".join(context.args or []).strip()
     if not query:
-        await message.reply_text(PLAYER_USAGE)
+        await ask_for_value(message, context, "player")
         return
     try:
         stats = await asyncio.to_thread(load_stats)

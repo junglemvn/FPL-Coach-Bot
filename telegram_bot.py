@@ -26,6 +26,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 
 from src.telegram_advice import latest_advice
 from src.telegram_fixtures import fixtures
+from src.telegram_prompts import ask_for_value, consume_value_reply
 from src.telegram_screenshot import (
     POSITIONS, SCREENSHOT_HINT, match_card_slots, name_key, read_screenshot, tenths, updates, validate_squad,
 )
@@ -39,6 +40,7 @@ MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
 TABLE_CACHE_SECONDS = 60
 DRAFT = "screenshot_squad"
 SCREENSHOT_EXAMPLE = "budget: 1m; free transfers: 2"
+FINANCIAL_COMMANDS = ("budget", "free_transfers", "sell")
 STATUS_LABELS = {
     "early_preview": "Early preview",
     "offline_reproduction": "Offline reproduction (preview evidence)",
@@ -108,11 +110,15 @@ async def start(
     message = private_message(update)
     if message is None:
         return
-    text = (f"{SCREENSHOT_HINT} Review the preview, edit any player, then confirm to get advice. "
-            f"You can include \"{SCREENSHOT_EXAMPLE}\" in the caption.\n\n"
-            "Use /player followed by a name for stats, or /rank to see the points leaders.\n"
-            "Use /fixtures followed by a club name or code to see its next three gameweeks.\n"
-            "Use /table to see the Premier League standings.")
+    text = (
+        "Your squad\n"
+        f"{SCREENSHOT_HINT}\n"
+        "Review the preview, tap Edit player to fix any mistakes, then tap Confirm for advice.\n"
+        f"If the screenshot omits your bank or free transfers, add a caption like {SCREENSHOT_EXAMPLE}.\n\n"
+        "Players and fixtures\n"
+        "Tap /player or /fixtures and reply to the prompt, or type /player Salah or /fixtures ARS in one message.\n"
+        "Use /rank for points leaders or /table for the Premier League standings."
+    )
     if is_allowed(update, allowed_user_id):
         text += "\n\nUse /recommendation to see the verified saved FPL run."
     await message.reply_text(text)
@@ -149,16 +155,26 @@ def format_recommendation(saved: dict, *, include_transfer_advice=True) -> str:
         return names[str(player_id)]
 
     status = STATUS_LABELS[result["recommendation_type"]]
-    starting = ", ".join(map(name, result["starting_XI"]))
-    bench = ", ".join(map(name, result["bench"]))
+    positions = {player["fpl_player_id"]: player["position"] for player in result["squad"]}
+    starting = {position: [] for position, _ in POSITIONS}
+    for player_id in result["starting_XI"]:
+        player_name = name(player_id)
+        if player_id == result["captain"]:
+            player_name += " (C)"
+        elif player_id == result["vice"]:
+            player_name += " (VC)"
+        starting[positions[player_id]].append(player_name)
+
+    bench_order = sorted(result["bench"], key=lambda player_id: positions[player_id] != "GK")
+    bench = ", ".join(f"{name(player_id)} ({positions[player_id]})" for player_id in bench_order)
     lines = [
         f"GW{result['target_GW']} · {status}",
         f"History through GW{result['history_through_GW']}",
         "",
-        f"Starting XI: {starting}",
-        f"Captain: {name(result['captain'])}",
-        f"Vice-captain: {name(result['vice'])}",
-        f"Bench: {bench} (reserve GK last)",
+        "Starting XI",
+        *(f"{position}: {', '.join(players)}" for position, players in starting.items()),
+        "",
+        f"Bench: {bench}",
         "",
         f"Expected points: {result['expected_GW_points']:.2f} this GW, "
         f"{result['expected_horizon_points']:.2f} over the saved horizon",
@@ -299,10 +315,9 @@ def screenshot_preview(draft):
         "",
         f"Bank: {'not shown' if bank is None else f'£{bank / 10:.1f}m'}"
         f" · Free transfers: {'not shown' if free is None else free}",
-        "Use Edit player or /edit to fix any slot. Confirm with the button or /confirm only if all 15 players are "
-        "still in your current squad. Check selling prices, bank and free transfers first. "
-        f"Add \"{SCREENSHOT_EXAMPLE}\" if the bank or free transfers are missing. "
-        "Set an individual selling price with /sell Player 5.5.",
+        "Tap Edit player to fix a name. Tap Confirm when all 15 players match your current squad.",
+        "For transfer advice, check the selling prices, bank and free transfers. "
+        "Use /sell, /budget or /free_transfers to enter a missing value.",
     ])
     if any(row["fpl_player_id"] is None for row in players):
         lines.append("Choose a player for each unresolved slot before confirming.")
@@ -567,6 +582,9 @@ async def revise_screenshot(update, context, *, run_dir, field=None):
     if field == "edit":
         await show_screenshot_slots(message, draft)
         return
+    if field in FINANCIAL_COMMANDS and not any(context.args or []):
+        await ask_for_value(message, context, field, draft_key=(draft["draft_id"], draft["revision"]))
+        return
     try:
         if field == "sell":
             name, _, price = " ".join(context.args).rpartition(" ")
@@ -602,12 +620,37 @@ async def revise_screenshot(update, context, *, run_dir, field=None):
     await reply_screenshot_preview(message, draft)
 
 
+async def handle_text(update, context, *, run_dir, commands):
+    message = private_message(update)
+    if message is None:
+        return
+    draft = own_screenshot_draft(update, context)
+    draft_key = (draft["draft_id"], draft["revision"]) if draft else None
+    command = consume_value_reply(message, context, draft_key=draft_key)
+    if command is None:
+        await revise_screenshot(update, context, run_dir=run_dir)
+        return
+    if not command:
+        await message.reply_text("This prompt is no longer active. Open the command again and reply to its latest message.")
+        return
+
+    previous_args = context.args
+    context.args = (message.text or "").split()
+    try:
+        if command in commands:
+            await commands[command](update, context)
+        else:
+            await revise_screenshot(update, context, run_dir=run_dir, field=command)
+    finally:
+        context.args = previous_args
+
+
 async def report_connection(application: Application, *, config: BotConfig) -> None:
     commands = [
         BotCommand("start", "Help and screenshot instructions"),
-        BotCommand("player", "Find a player and see their FPL stats"),
+        BotCommand("player", "Look up stats by player name or ID"),
         BotCommand("rank", "Rank players by season, gameweek or expected points"),
-        BotCommand("fixtures", "See a club's next three gameweeks"),
+        BotCommand("fixtures", "Look up a club's next three gameweeks"),
         BotCommand("table", "See the Premier League standings"),
         BotCommand("edit", "Edit a player in your screenshot draft"),
         BotCommand("confirm", "Confirm your squad and get advice"),
@@ -660,10 +703,14 @@ def build_application(config: BotConfig) -> Application:
         partial(report_connection, config=config)
     ).build()
     start_handler = partial(start, allowed_user_id=config.allowed_user_id)
+    lookup_commands = {
+        "player": partial(player, load_stats=load_stats),
+        "fixtures": partial(fixtures, load_fixtures=load_fixtures),
+    }
     application.add_handler(CommandHandler("start", start_handler))
-    application.add_handler(CommandHandler("player", partial(player, load_stats=load_stats)))
+    for command, callback in lookup_commands.items():
+        application.add_handler(CommandHandler(command, callback))
     application.add_handler(CommandHandler("rank", partial(rank, load_stats=load_stats)))
-    application.add_handler(CommandHandler("fixtures", partial(fixtures, load_fixtures=load_fixtures)))
     application.add_handler(CommandHandler("table", partial(table, load_table=load_table)))
     recommendation_handler = partial(
         recommendation, allowed_user_id=config.allowed_user_id, run_dir=config.run_dir,
@@ -676,11 +723,11 @@ def build_application(config: BotConfig) -> Application:
             application.add_handler(CommandHandler(command, callback))
     application.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE,
                                            partial(screenshot, run_dir=config.run_dir)))
-    for command in ("confirm", "edit", "budget", "free_transfers", "sell"):
+    for command in ("confirm", "edit", *FINANCIAL_COMMANDS):
         application.add_handler(CommandHandler(command, partial(revise_screenshot, run_dir=config.run_dir,
                                                                  field=command)))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,
-                                           partial(revise_screenshot, run_dir=config.run_dir)))
+                                           partial(handle_text, run_dir=config.run_dir, commands=lookup_commands)))
     application.add_handler(CallbackQueryHandler(partial(screenshot_callback, run_dir=config.run_dir),
                                                  pattern=r"^ss:"))
     return application

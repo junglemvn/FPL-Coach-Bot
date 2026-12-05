@@ -5,6 +5,7 @@ import logging
 from difflib import get_close_matches
 from subprocess import SubprocessError
 
+from src.telegram_prompts import ask_for_value
 from src.telegram_screenshot import name_key
 from src.telegram_stats import _private_message
 
@@ -30,19 +31,19 @@ def _club_results(clubs, query):
     return [], list(dict.fromkeys(by_alias[name] for name in suggestions))[:3]
 
 
+def _club_codes(clubs):
+    codes = ", ".join(sorted(club["short_name"] for club in clubs))
+    return f"Club codes: {codes}" if codes else "No club codes are available."
+
+
 def _fixture_text(schedule, query):
     clubs = sorted(schedule["clubs"], key=lambda club: club["short_name"])
-    codes = ", ".join(club["short_name"] for club in clubs)
-    club_list = f"Club codes: {codes}" if codes else "No club codes are available."
-    if not query:
-        return f"{USAGE}\n{club_list}"
-
     matches, suggestions = _club_results(clubs, query)
     if not matches:
         if suggestions:
             commands = ", ".join(f"/fixtures {code}" for code in suggestions)
             return f"No club found. Try {commands}."
-        return f"No club found. {USAGE}\n{club_list}"
+        return f"No club found. {USAGE}\n{_club_codes(clubs)}"
     if len(matches) > 1:
         lines = ["Multiple clubs match. Choose a club code."]
         lines.extend(f"{club['name']} · /fixtures {club['short_name']}" for club in matches)
@@ -98,8 +99,11 @@ async def fixtures(update, context, *, load_fixtures):
     query = " ".join(context.args or []).strip()
     try:
         schedule = await asyncio.to_thread(load_fixtures)
-        text = _fixture_text(schedule, query)
+        text = _fixture_text(schedule, query) if query else _club_codes(schedule["clubs"])
     except FIXTURE_ERRORS as error:
         LOGGER.warning("Could not read upcoming fixtures (%s)", type(error).__name__)
-        text = f"{USAGE}\n{UNAVAILABLE}" if not query else UNAVAILABLE
-    await message.reply_text(text)
+        text = UNAVAILABLE
+    if query:
+        await message.reply_text(text)
+    else:
+        await ask_for_value(message, context, "fixtures", extra_text=text)
