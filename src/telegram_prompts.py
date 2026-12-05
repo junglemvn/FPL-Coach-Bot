@@ -25,7 +25,7 @@ async def ask_for_value(message, context, command, *, draft_key=None, extra_text
     text = f"{question}\nFor example, reply with {example} or type /{command} {example}."
     if extra_text:
         text = f"{text}\n{extra_text}"
-    prompt = await message.reply_text(text, reply_markup=ForceReply(input_field_placeholder=example))
+    prompt = await message.reply_text(text, reply_markup=ForceReply())
     message_id = getattr(prompt, "message_id", None)
     if type(message_id) is int:
         context.user_data[_PROMPT_KEY] = {
