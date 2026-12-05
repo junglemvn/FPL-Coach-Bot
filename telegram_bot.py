@@ -24,6 +24,7 @@ from telegram.error import InvalidToken, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from src.telegram_advice import latest_advice
+from src.telegram_fixtures import fixtures
 from src.telegram_screenshot import (
     POSITIONS, SCREENSHOT_HINT, match_card_slots, name_key, read_screenshot, tenths, updates, validate_squad,
 )
@@ -106,7 +107,8 @@ async def start(
         return
     text = (f"{SCREENSHOT_HINT} Review the preview, edit any player, then confirm to get advice. "
             f"You can include \"{SCREENSHOT_EXAMPLE}\" in the caption.\n\n"
-            "Use /player followed by a name for stats, or /rank to see the points leaders.")
+            "Use /player followed by a name for stats, or /rank to see the points leaders.\n"
+            "Use /fixtures followed by a club name or code to see its next three gameweeks.")
     if is_allowed(update, allowed_user_id):
         text += "\n\nUse /recommendation to see the verified saved FPL run."
     await message.reply_text(text)
@@ -118,7 +120,7 @@ def run_helper(module: str, *args: str, payload=None):
     environment.pop("MANAGER_DATABASE_URL", None)
     if module != "scripts.telegram_manager":
         environment.pop("FPL_TELEGRAM_DATABASE_URL", None)
-    if module in {"scripts.telegram_screenshot", "scripts.telegram_stats"}:
+    if module in {"scripts.telegram_screenshot", "scripts.telegram_stats", "scripts.telegram_fixtures"}:
         environment.pop("DATABASE_URL", None)
     interpreter = environment.get("FPL_BOT_HELPER_PYTHON") or str(ROOT / ".venv/bin/python")
     result = subprocess.run(
@@ -599,6 +601,7 @@ async def report_connection(application: Application, *, config: BotConfig) -> N
         BotCommand("start", "Help and screenshot instructions"),
         BotCommand("player", "Find a player and see their FPL stats"),
         BotCommand("rank", "Rank players by season, gameweek or expected points"),
+        BotCommand("fixtures", "See a club's next three gameweeks"),
         BotCommand("edit", "Edit a player in your screenshot draft"),
         BotCommand("confirm", "Confirm your squad and get advice"),
         BotCommand("budget", "Set your available bank in millions"),
@@ -629,6 +632,9 @@ def build_application(config: BotConfig) -> Application:
     def load_stats() -> dict:
         return run_helper("scripts.telegram_stats", str(config.run_dir))
 
+    def load_fixtures() -> dict:
+        return run_helper("scripts.telegram_fixtures", str(config.run_dir))
+
     application = Application.builder().token(config.token).post_init(
         partial(report_connection, config=config)
     ).build()
@@ -636,6 +642,7 @@ def build_application(config: BotConfig) -> Application:
     application.add_handler(CommandHandler("start", start_handler))
     application.add_handler(CommandHandler("player", partial(player, load_stats=load_stats)))
     application.add_handler(CommandHandler("rank", partial(rank, load_stats=load_stats)))
+    application.add_handler(CommandHandler("fixtures", partial(fixtures, load_fixtures=load_fixtures)))
     recommendation_handler = partial(
         recommendation, allowed_user_id=config.allowed_user_id, run_dir=config.run_dir,
     )
