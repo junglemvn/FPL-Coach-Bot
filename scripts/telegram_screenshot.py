@@ -62,7 +62,10 @@ def screenshot_advice(run_dir, manifest, saved, draft):
             chosen = candidate
 
     result = describe_decision(chosen, week)
-    del result["squad"]
+    result["squad"] = [
+        {"fpl_player_id": player["fpl_player_id"], "position": player["position"]}
+        for player in result["squad"]
+    ]
     result.update(
         target_GW=week, recommendation_type=saved["recommendation_type"],
         history_through_GW=saved["history_through_GW"], selection_mode="manage",
