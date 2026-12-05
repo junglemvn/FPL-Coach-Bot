@@ -22,8 +22,11 @@ from telegram import (
 )
 from telegram.constants import ChatType
 from telegram.error import InvalidToken, TelegramError
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters,
+)
 
+from src.telegram_activity import record_activity
 from src.telegram_advice import latest_advice
 from src.telegram_fixtures import fixtures
 from src.telegram_prompts import ask_for_value, consume_value_reply
@@ -55,6 +58,7 @@ class BotConfig:
     run_dir: Path
     manager_season: str | None = None
     advice_dir: Path = ROOT / "data/pipeline/telegram_advice"
+    activity_database_url: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_environment(cls) -> "BotConfig":
@@ -89,8 +93,9 @@ class BotConfig:
             raise ValueError("Set FPL_TELEGRAM_DATABASE_URL for the Telegram reader role.")
         advice_dir_value = os.environ.get("FPL_TELEGRAM_ADVICE_DIR", "").strip()
         advice_dir = Path(advice_dir_value).expanduser().resolve() if advice_dir_value else cls.advice_dir
+        activity_database_url = os.environ.get("FPL_TELEGRAM_ACTIVITY_DATABASE_URL", "").strip() or None
         return cls(token=token, allowed_user_id=allowed_user_id, run_dir=run_dir,
-                   manager_season=manager_season, advice_dir=advice_dir)
+                   manager_season=manager_season, advice_dir=advice_dir, activity_database_url=activity_database_url)
 
 
 def is_allowed(update: Update, allowed_user_id: int) -> bool:
@@ -102,6 +107,15 @@ def is_allowed(update: Update, allowed_user_id: int) -> bool:
         and user is not None
         and user.id == allowed_user_id
     )
+
+
+async def track_activity(update: Update, _context: ContextTypes.DEFAULT_TYPE, *, database_url: str) -> None:
+    if update.message is None and update.callback_query is None:
+        return
+    chat = update.effective_chat
+    user = update.effective_user
+    if chat is not None and chat.type == ChatType.PRIVATE and user is not None and not user.is_bot:
+        await record_activity(database_url, user.id)
 
 
 async def start(
@@ -127,6 +141,7 @@ async def start(
 def run_helper(module: str, *args: str, payload=None):
     environment = os.environ.copy()
     environment.pop("TELEGRAM_BOT_TOKEN", None)
+    environment.pop("FPL_TELEGRAM_ACTIVITY_DATABASE_URL", None)
     environment.pop("MANAGER_DATABASE_URL", None)
     if module != "scripts.telegram_manager":
         environment.pop("FPL_TELEGRAM_DATABASE_URL", None)
@@ -479,7 +494,7 @@ async def search_screenshot_players(message, draft, text):
     await message.reply_text(prompt, reply_markup=InlineKeyboardMarkup(buttons))
 
 
-async def confirm_screenshot(message, draft, *, run_dir):
+async def confirm_screenshot(message, draft, *, run_dir, record_advice=None):
     players = draft["players"]
     try:
         if any(row["fpl_player_id"] is None for row in players):
@@ -511,13 +526,18 @@ async def confirm_screenshot(message, draft, *, run_dir):
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
         LOGGER.error("Screenshot advice unavailable (%s)", type(error).__name__)
         text = "Advice is temporarily unavailable for this screenshot squad. Send /confirm to retry."
+        advice_available = False
+    else:
+        advice_available = True
     await message.reply_text(
         text,
         reply_markup=InlineKeyboardMarkup([[screenshot_button(draft, "Edit player", "edit")]]),
     )
+    if advice_available and record_advice is not None:
+        await record_advice(draft["owner_id"])
 
 
-async def screenshot_callback(update, context, *, run_dir):
+async def screenshot_callback(update, context, *, run_dir, record_advice=None):
     query = update.callback_query
     chat = update.effective_chat
     if query is None:
@@ -541,7 +561,8 @@ async def screenshot_callback(update, context, *, run_dir):
         draft["revision"] += 1
         await reply_screenshot_preview(message, draft)
     elif action == "confirm":
-        await confirm_screenshot(message, draft, run_dir=run_dir)
+        recorder = None if getattr(update.effective_user, "is_bot", False) else record_advice
+        await confirm_screenshot(message, draft, run_dir=run_dir, record_advice=recorder)
     elif match := re.fullmatch(r"slot:([0-9]{1,2})", action):
         index = int(match[1])
         if index < len(draft["players"]):
@@ -567,7 +588,7 @@ async def screenshot_callback(update, context, *, run_dir):
             await reply_screenshot_preview(message, draft)
 
 
-async def revise_screenshot(update, context, *, run_dir, field=None):
+async def revise_screenshot(update, context, *, run_dir, field=None, record_advice=None):
     message = private_message(update)
     if message is None:
         return
@@ -577,7 +598,8 @@ async def revise_screenshot(update, context, *, run_dir, field=None):
             await message.reply_text("Send your FPL pitch screenshot first.")
         return
     if field == "confirm":
-        await confirm_screenshot(message, draft, run_dir=run_dir)
+        recorder = None if getattr(update.effective_user, "is_bot", False) else record_advice
+        await confirm_screenshot(message, draft, run_dir=run_dir, record_advice=recorder)
         return
     if field == "edit":
         await show_screenshot_slots(message, draft)
@@ -702,6 +724,15 @@ def build_application(config: BotConfig) -> Application:
     application = Application.builder().token(config.token).post_init(
         partial(report_connection, config=config)
     ).build()
+    record_advice = None
+    if database_url := config.activity_database_url:
+        application.add_handler(
+            TypeHandler(Update, partial(track_activity, database_url=database_url), block=False), group=-1,
+        )
+
+        async def record_advice(user_id: int) -> None:
+            application.create_task(record_activity(database_url, user_id, advice_received=True))
+
     start_handler = partial(start, allowed_user_id=config.allowed_user_id)
     lookup_commands = {
         "player": partial(player, load_stats=load_stats),
@@ -724,12 +755,13 @@ def build_application(config: BotConfig) -> Application:
     application.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE,
                                            partial(screenshot, run_dir=config.run_dir)))
     for command in ("confirm", "edit", *FINANCIAL_COMMANDS):
-        application.add_handler(CommandHandler(command, partial(revise_screenshot, run_dir=config.run_dir,
-                                                                 field=command)))
+        callback = partial(revise_screenshot, run_dir=config.run_dir, field=command, record_advice=record_advice)
+        application.add_handler(CommandHandler(command, callback))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,
                                            partial(handle_text, run_dir=config.run_dir, commands=lookup_commands)))
-    application.add_handler(CallbackQueryHandler(partial(screenshot_callback, run_dir=config.run_dir),
-                                                 pattern=r"^ss:"))
+    application.add_handler(CallbackQueryHandler(
+        partial(screenshot_callback, run_dir=config.run_dir, record_advice=record_advice), pattern=r"^ss:",
+    ))
     return application
 
 
