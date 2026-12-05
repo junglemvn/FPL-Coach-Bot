@@ -14,6 +14,7 @@ from functools import lru_cache, partial
 from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 from telegram import (
     BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat, InlineKeyboardButton,
@@ -30,11 +31,13 @@ from src.telegram_screenshot import (
     POSITIONS, SCREENSHOT_HINT, match_card_slots, name_key, read_screenshot, tenths, updates, validate_squad,
 )
 from src.telegram_stats import player, rank
+from src.telegram_table import table
 
 
 ROOT = Path(__file__).resolve().parent
 LOGGER = logging.getLogger(__name__)
 MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
+TABLE_CACHE_SECONDS = 60
 DRAFT = "screenshot_squad"
 SCREENSHOT_EXAMPLE = "budget: 1m; free transfers: 2"
 FINANCIAL_COMMANDS = ("budget", "free_transfers", "sell")
@@ -114,7 +117,7 @@ async def start(
         f"If the screenshot omits your bank or free transfers, add a caption like {SCREENSHOT_EXAMPLE}.\n\n"
         "Players and fixtures\n"
         "Tap /player or /fixtures and reply to the prompt, or type /player Salah or /fixtures ARS in one message.\n"
-        "Use /rank to see the points leaders."
+        "Use /rank for points leaders or /table for the Premier League standings."
     )
     if is_allowed(update, allowed_user_id):
         text += "\n\nUse /recommendation to see the verified saved FPL run."
@@ -127,7 +130,9 @@ def run_helper(module: str, *args: str, payload=None):
     environment.pop("MANAGER_DATABASE_URL", None)
     if module != "scripts.telegram_manager":
         environment.pop("FPL_TELEGRAM_DATABASE_URL", None)
-    if module in {"scripts.telegram_screenshot", "scripts.telegram_stats", "scripts.telegram_fixtures"}:
+    if module in {
+        "scripts.telegram_screenshot", "scripts.telegram_stats", "scripts.telegram_fixtures", "scripts.telegram_table",
+    }:
         environment.pop("DATABASE_URL", None)
     interpreter = environment.get("FPL_BOT_HELPER_PYTHON") or str(ROOT / ".venv/bin/python")
     result = subprocess.run(
@@ -646,6 +651,7 @@ async def report_connection(application: Application, *, config: BotConfig) -> N
         BotCommand("player", "Look up stats by player name or ID"),
         BotCommand("rank", "Rank players by season, gameweek or expected points"),
         BotCommand("fixtures", "Look up a club's next three gameweeks"),
+        BotCommand("table", "See the Premier League standings"),
         BotCommand("edit", "Edit a player in your screenshot draft"),
         BotCommand("confirm", "Confirm your squad and get advice"),
         BotCommand("budget", "Set your available bank in millions"),
@@ -679,6 +685,20 @@ def build_application(config: BotConfig) -> Application:
     def load_fixtures() -> dict:
         return run_helper("scripts.telegram_fixtures", str(config.run_dir))
 
+    standings = None
+    standings_expire_at = 0.0
+
+    def load_table() -> dict:
+        nonlocal standings, standings_expire_at
+        if standings is None or monotonic() >= standings_expire_at:
+            manifest = json.loads((config.run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+            season = manifest["configuration"]["season"]
+            if not isinstance(season, str) or not re.fullmatch(r"[0-9]{4}_[0-9]{4}", season):
+                raise ValueError("The forecast run has an invalid season")
+            standings = run_helper("scripts.telegram_table", season[:4])
+            standings_expire_at = monotonic() + TABLE_CACHE_SECONDS
+        return standings
+
     application = Application.builder().token(config.token).post_init(
         partial(report_connection, config=config)
     ).build()
@@ -691,6 +711,7 @@ def build_application(config: BotConfig) -> Application:
     for command, callback in lookup_commands.items():
         application.add_handler(CommandHandler(command, callback))
     application.add_handler(CommandHandler("rank", partial(rank, load_stats=load_stats)))
+    application.add_handler(CommandHandler("table", partial(table, load_table=load_table)))
     recommendation_handler = partial(
         recommendation, allowed_user_id=config.allowed_user_id, run_dir=config.run_dir,
     )
