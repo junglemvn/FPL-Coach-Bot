@@ -14,9 +14,12 @@ from src.pipeline_inputs import timestamp
 from src.telegram_screenshot import validate_squad
 
 
-def screenshot_roster(tables):
+def screenshot_roster(tables, *, include_removed=False):
     keys = ["season", "fpl_team_id"]
-    players = tables["players"][[*keys, "fpl_player_id", "position", "web_name", "name"]]
+    player_columns = [*keys, "fpl_player_id", "position", "web_name", "name"]
+    if include_removed and "removed" in tables["players"]:
+        player_columns.append("removed")
+    players = tables["players"][player_columns]
     teams = tables["teams"][[*keys, "short_name"]].rename(columns={"short_name": "team"})
     return players.merge(teams, on=keys, how="left", validate="many_to_one").drop(
         columns="season"
@@ -94,8 +97,12 @@ def main():
     manifest, saved, _, _ = verify_run(args.run_dir)
     if args.action == "roster":
         tables = pd.read_pickle(args.run_dir / "inputs/runtime_tables.pkl")
-        result = {"players": screenshot_roster(tables),
-                  "target_GW": saved["target_GW"]}
+        season = saved["season"]
+        roster_tables = {
+            name: tables[name].loc[tables[name].season.eq(season)] for name in ("players", "teams")
+        }
+        result = {"players": screenshot_roster(roster_tables, include_removed=True),
+                  "season": season, "target_GW": saved["target_GW"]}
     else:
         result = screenshot_advice(args.run_dir, manifest, saved, json.load(sys.stdin))
     print(json.dumps(result, allow_nan=False))
