@@ -16,13 +16,19 @@ _PROMPTS = {
         "Which player's selling price should I update? Use the name in your screenshot preview and the price in millions.",
         "Haaland 14.0",
     ),
+    "transfer_terms": ("Enter your bank in millions, free transfers, or both.", "bank 1.5; free transfers 2"),
+    "selling_price": ("Enter the player's selling price in millions.", "5.5"),
 }
 _PROMPT_QUESTIONS = {question for question, _ in _PROMPTS.values()}
+_REPLY_ONLY = {"transfer_terms", "selling_price"}
 
 
 async def ask_for_value(message, context, command, *, draft_key=None, extra_text=None):
     question, example = _PROMPTS[command]
-    text = f"{question}\nFor example, reply with {example} or type /{command} {example}."
+    text = f"{question}\nFor example, reply with {example}"
+    if command not in _REPLY_ONLY:
+        text += f" or type /{command} {example}"
+    text += "."
     if extra_text:
         text = f"{text}\n{extra_text}"
     prompt = await message.reply_text(text, reply_markup=ForceReply())

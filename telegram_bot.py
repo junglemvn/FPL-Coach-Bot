@@ -33,6 +33,9 @@ from src.telegram_prompts import ask_for_value, consume_value_reply
 from src.telegram_screenshot import (
     POSITIONS, SCREENSHOT_HINT, match_card_slots, name_key, read_screenshot, tenths, updates, validate_squad,
 )
+from src.telegram_squad_entry import (
+    blank_players, candidate_players, parse_price, parse_transfer_terms, price_counts, unresolved_slots,
+)
 from src.telegram_stats import player, rank
 from src.telegram_table import table
 
@@ -127,7 +130,8 @@ async def start(
     text = (
         "Your squad\n"
         f"{SCREENSHOT_HINT}\n"
-        "Review the preview, tap Edit player to fix any mistakes, then tap Confirm for advice.\n"
+        "Or use /select to enter your squad manually.\n"
+        "Review the squad and tap Get lineup advice when all 15 players are correct.\n"
         f"If the screenshot omits your bank or free transfers, add a caption like {SCREENSHOT_EXAMPLE}.\n\n"
         "Players and fixtures\n"
         "Tap /player or /fixtures and reply to the prompt, or type /player Salah or /fixtures ARS in one message.\n"
@@ -290,76 +294,118 @@ def private_message(update):
     return update.message if chat and chat.type == ChatType.PRIVATE and update.effective_user else None
 
 
-def screenshot_player_label(row):
+def screenshot_player_label(row, *, manual=False):
     if row["fpl_player_id"] is None:
-        label = " ".join(row["ocr_label"].split())[:40]
-        return f"Unresolved ({label or 'blank'})"
+        label = " ".join(row.get("ocr_label", "").split())[:40]
+        return "Empty" if manual else f"Unresolved ({label or 'blank'})"
     return row["web_name"][:40]
 
 
 def screenshot_preview(draft):
     players = draft["players"]
     source = draft.get("source_GW")
-    is_points = draft["view"] == "iphone_points"
+    view = draft.get("view")
+    is_points = view == "iphone_points"
     forecast = f"Forecast GW{draft['target_GW']}"
 
     def labels(rows):
         parts = []
         for row in rows:
-            label = screenshot_player_label(row)
+            label = screenshot_player_label(row, manual=view == "manual")
             if row["selling_price"] is not None:
                 label += f" (£{row['selling_price'] / 10:.1f}m)"
-            elif row["fpl_player_id"] is not None and not is_points:
-                label += " (price unreadable)"
             parts.append(label)
         return ", ".join(parts)
 
-    heading = f"Screenshot GW{source}" if source is not None else "Screenshot squad"
-    lines = [f"{heading} · {forecast}"]
-    prices_missing = any(row["selling_price"] is None for row in players)
+    heading = squad_source(view, source)
+    lines = [f"{heading} · {forecast}", f"{15 - len(unresolved_slots(players))}/15 players selected"]
     if is_points:
         lines.extend(["Screenshot starters: " + labels(players[:11]),
                       "Screenshot bench: " + labels(players[11:])])
-        if prices_missing:
-            lines.append("Points screenshots give lineup advice until you supply the selling prices.")
     else:
         for pos, _ in POSITIONS:
             lines.append(f"{pos}: " + labels(row for row in players if row["position"] == pos))
-    bank, free = draft.get("bank_tenths"), draft.get("free_transfers")
-    lines.extend([
-        "",
-        f"Bank: {'not shown' if bank is None else f'£{bank / 10:.1f}m'}"
-        f" · Free transfers: {'not shown' if free is None else free}",
-        "Tap Edit player to fix a name. Tap Confirm when all 15 players match your current squad.",
-        "For transfer advice, check the selling prices, bank and free transfers. "
-        "Use /sell, /budget or /free_transfers to enter a missing value.",
-    ])
-    if any(row["fpl_player_id"] is None for row in players):
-        lines.append("Choose a player for each unresolved slot before confirming.")
-    if (not is_points or not prices_missing) and (bank is None or free is None or prices_missing):
-        lines.append("Missing financial details mean lineup advice only.")
+    lines.extend(["", transfer_details_summary(draft)])
+    if not transfer_details_complete(draft):
+        lines.append("Add transfer details to compare a transfer.")
     return "\n".join(lines)
+
+
+def squad_source(view, source_GW):
+    if view == "manual":
+        return "Manual squad"
+    return "Screenshot squad" if source_GW is None else f"Screenshot GW{source_GW}"
+
+
+def transfer_details_summary(draft):
+    bank, free = draft.get("bank_tenths"), draft.get("free_transfers")
+    priced, _ = price_counts(draft["players"])
+    bank_label = "unknown" if bank is None else f"£{bank / 10:.1f}m"
+    free_label = "unknown" if free is None else free
+    return f"Bank: {bank_label} · Free transfers: {free_label} · Selling prices: {priced}/15"
+
+
+def transfer_details_complete(draft):
+    priced, _ = price_counts(draft["players"])
+    return priced == 15 and draft.get("bank_tenths") is not None and draft.get("free_transfers") is not None
 
 
 def screenshot_button(draft, label, action):
     return InlineKeyboardButton(label, callback_data=f"ss:{draft['draft_id']}:{draft['revision']}:{action}")
 
 
-async def reply_screenshot_preview(message, draft):
-    await message.reply_text(
-        screenshot_preview(draft),
-        reply_markup=InlineKeyboardMarkup([[
-            screenshot_button(draft, "Edit player", "edit"),
-            screenshot_button(draft, "Confirm", "confirm"),
-        ]]),
+async def reply_screenshot_preview(message, draft, *, allow_restart=False):
+    pending = unresolved_slots(draft["players"])
+    if pending:
+        label = "Choose next player" if draft.get("view") == "manual" else (
+            f"Fix {len(pending)} {'player' if len(pending) == 1 else 'players'}"
+        )
+        primary = screenshot_button(draft, label, "fix")
+    else:
+        primary = screenshot_button(draft, "Get lineup advice", "confirm")
+    buttons = [
+        [primary],
+        [screenshot_button(draft, "Edit player", "edit"),
+         screenshot_button(draft, "Transfer details", "finance")],
+    ]
+    if allow_restart:
+        buttons.append([screenshot_button(draft, "Start new squad", "restart")])
+    await message.reply_text(screenshot_preview(draft), reply_markup=InlineKeyboardMarkup(buttons))
+
+
+def next_missing_price(draft):
+    return next(
+        (index for index, row in enumerate(draft["players"])
+         if row["fpl_player_id"] is not None and row["selling_price"] is None),
+        None,
     )
 
 
-def screenshot_advice_text(saved, *, source_GW=None):
+async def show_transfer_details(message, draft):
+    close_screenshot_editor(draft)
+    draft["revision"] += 1
+    buttons = [[screenshot_button(draft, "Set bank / free transfers", "terms")]]
+    if next_missing_price(draft) is not None:
+        buttons.append([screenshot_button(draft, "Add next missing price", "next_price")])
+    for index, row in enumerate(draft["players"]):
+        if row["fpl_player_id"] is None:
+            continue
+        price = row["selling_price"]
+        label = "add selling price" if price is None else f"£{price / 10:.1f}m"
+        buttons.append([screenshot_button(draft, f"{screenshot_player_label(row)} · {label}", f"price:{index}")])
+    buttons.append([screenshot_button(draft, "Back to squad", "cancel")])
+    await message.reply_text(
+        f"Transfer details\n{transfer_details_summary(draft)}\n"
+        "Tap a player to enter their FPL selling price.",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
+def screenshot_advice_text(saved, *, source_GW=None, view=None):
     result = saved["recommendation"]
     advice = format_recommendation(saved, include_transfer_advice=saved["compared"])
     if len(saved["prices_missing"]) == 15:
-        advice += "\n\nLineup only. Upload a Transfers pitch with all 15 selling prices for transfer advice."
+        advice += "\n\nLineup only. Add all 15 selling prices in Transfer details for transfer advice."
     elif saved["prices_missing"]:
         advice += "\n\nLineup only. Add the selling prices for " + ", ".join(saved["prices_missing"]) + "."
     if terms_missing := saved.get("terms_missing"):
@@ -373,7 +419,7 @@ def screenshot_advice_text(saved, *, source_GW=None):
         advice += f"\nSell for £{result['sold_tenths'] / 10:.1f}m · Buy for £{result['bought_tenths'] / 10:.1f}m"
     weeks = saved["horizon_GWs"]
     horizon = f"GW{weeks[0]}–GW{weeks[-1]}" if len(weeks) > 1 else f"GW{weeks[0]}"
-    source = "Screenshot squad" if source_GW is None else f"Screenshot GW{source_GW}"
+    source = squad_source(view, source_GW)
     return (
         f"{source} · Forecast {horizon}\n\n{advice}"
         + ("\n\nCompared holding with up to one free transfer." if saved["compared"] else "")
@@ -394,7 +440,7 @@ async def screenshot(update, context, *, run_dir):
         return
     attachment = message.photo[-1] if message.photo else message.document
     if (attachment.file_size or 0) > MAX_SCREENSHOT_BYTES:
-        await message.reply_text("Send a screenshot under 8 MB.")
+        await message.reply_text("Send a screenshot under 8 MB or enter your squad with /select.")
         return
     try:
         terms = updates(message.caption or "")
@@ -410,20 +456,46 @@ async def screenshot(update, context, *, run_dir):
         if not any(row["fpl_player_id"] is not None for row in players):
             raise ValueError(f"I couldn't match any player names. {SCREENSHOT_HINT}")
     except ValueError as error:
-        await message.reply_text(str(error))
+        await message.reply_text(f"{error} You can enter your squad with /select.")
         return
     except (ImportError, RuntimeError, NameError, OSError, subprocess.SubprocessError, TelegramError) as error:
         LOGGER.error("Screenshot processing unavailable (%s)", type(error).__name__)
-        await message.reply_text(f"I couldn't read that image. {SCREENSHOT_HINT}")
+        await message.reply_text(f"I couldn't read that image. {SCREENSHOT_HINT} Or use /select.")
         return
-    draft = {
-        "players": players, "view": pitch.view, "source_GW": pitch.source_GW, "target_GW": market["target_GW"],
-        "bank_tenths": pitch.bank_tenths, "free_transfers": pitch.free_transfers, **terms, "confirmed": False,
+    draft = make_squad_draft(update, market, players, view=pitch.view, source_GW=pitch.source_GW)
+    draft.update({"bank_tenths": pitch.bank_tenths, "free_transfers": pitch.free_transfers, **terms})
+    context.user_data[DRAFT] = draft
+    await reply_screenshot_preview(message, draft)
+
+
+def make_squad_draft(update, market, players, *, view, source_GW=None):
+    return {
+        "players": players, "view": view, "source_GW": source_GW, "target_GW": market["target_GW"],
+        "bank_tenths": None, "free_transfers": None, "confirmed": False,
         "roster": market["players"], "draft_id": token_hex(8), "revision": 0,
         "owner_id": update.effective_user.id, "chat_id": update.effective_chat.id,
     }
-    context.user_data[DRAFT] = draft
-    await reply_screenshot_preview(message, draft)
+
+
+async def select_squad(update, context, *, run_dir):
+    message = private_message(update)
+    if message is None:
+        return
+    draft = own_screenshot_draft(update, context)
+    resuming = draft is not None
+    if draft is None:
+        try:
+            market = await asyncio.to_thread(run_helper, "scripts.telegram_screenshot", "roster", str(run_dir))
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            LOGGER.error("Squad roster unavailable (%s)", type(error).__name__)
+            await message.reply_text("Player selection is temporarily unavailable. Try /select again in a moment.")
+            return
+        draft = make_squad_draft(update, market, blank_players(), view="manual")
+        context.user_data[DRAFT] = draft
+    else:
+        close_screenshot_editor(draft)
+        draft["revision"] += 1
+    await reply_screenshot_preview(message, draft, allow_restart=resuming)
 
 
 def own_screenshot_draft(update, context):
@@ -437,6 +509,9 @@ def own_screenshot_draft(update, context):
 def close_screenshot_editor(draft):
     draft.pop("edit_slot", None)
     draft.pop("edit_candidates", None)
+    draft.pop("fixing", None)
+    draft.pop("price_slot", None)
+    draft.pop("restart_pending", None)
 
 
 def invalidate_screenshot(draft):
@@ -451,34 +526,36 @@ async def show_screenshot_slots(message, draft):
     buttons = []
     slots = sorted(enumerate(draft["players"]), key=lambda item: item[1]["fpl_player_id"] is not None)
     for index, row in slots:
-        label = f"{index + 1}. {row['position']} · {screenshot_player_label(row)}"
+        player = screenshot_player_label(row, manual=draft.get("view") == "manual")
+        label = f"{index + 1}. {row['position']} · {player}"
         buttons.append([screenshot_button(draft, label, f"slot:{index}")])
     buttons.append([screenshot_button(draft, "Cancel", "cancel")])
     await message.reply_text("Choose a slot to edit.", reply_markup=InlineKeyboardMarkup(buttons))
 
 
+async def prompt_screenshot_slot(message, draft, index, *, fixing=False):
+    close_screenshot_editor(draft)
+    row = draft["players"][index]
+    draft["revision"] += 1
+    draft["edit_slot"] = index
+    draft["fixing"] = fixing
+    player = screenshot_player_label(row, manual=draft.get("view") == "manual")
+    label = f"{row['position']} · {player}"
+    await message.reply_text(
+        f"Type a name or prefix for slot {index + 1} ({label}).",
+        reply_markup=InlineKeyboardMarkup([[screenshot_button(draft, "Cancel", "cancel")]]),
+    )
+
+
 async def search_screenshot_players(message, draft, text):
-    query = name_key(text)
-    if not query:
+    if not name_key(text):
         await message.reply_text("Type a player name or prefix.")
         return
     slot = draft["edit_slot"]
     current = draft["players"][slot]
-    selected = {row["fpl_player_id"] for index, row in enumerate(draft["players"]) if index != slot}
-    candidates = []
-    for row in draft["roster"]:
-        if row["position"] != current["position"] or row["fpl_player_id"] in selected:
-            continue
-        full_name = row.get("name") or ""
-        names = [row["web_name"], full_name, *full_name.split()]
-        keys = [name_key(name) for name in names]
-        if any(key.startswith(query) for key in keys):
-            candidates.append((query in keys, row))
-    candidates.sort(key=lambda item: (
-        not item[0], name_key(item[1]["web_name"]), item[1]["fpl_player_id"],
-    ))
+    candidates = candidate_players(draft["players"], draft["roster"], slot, text)
     draft["revision"] += 1
-    draft["edit_candidates"] = {row["fpl_player_id"]: row for _, row in candidates[:8]}
+    draft["edit_candidates"] = {row["fpl_player_id"]: row for row in candidates[:8]}
     buttons = []
     for player_id, row in draft["edit_candidates"].items():
         parts = [row.get("name") or row["web_name"], row.get("team"), f"#{player_id}"]
@@ -497,8 +574,8 @@ async def search_screenshot_players(message, draft, text):
 async def confirm_screenshot(message, draft, *, run_dir, record_advice=None):
     players = draft["players"]
     try:
-        if any(row["fpl_player_id"] is None for row in players):
-            raise ValueError("Choose a player for each unresolved slot before confirming.")
+        if unresolved_slots(players):
+            raise ValueError("Choose a player for each unresolved slot before getting advice.")
         validate_squad(players)
         roster = {row["fpl_player_id"]: row for row in draft["roster"]}
         if any(roster.get(row["fpl_player_id"], {}).get("position") != row["position"] for row in players):
@@ -522,18 +599,24 @@ async def confirm_screenshot(message, draft, *, run_dir, record_advice=None):
     try:
         saved = await asyncio.to_thread(run_helper, "scripts.telegram_screenshot", "advice", str(run_dir),
                                         payload=payload)
-        text = screenshot_advice_text(saved, source_GW=draft.get("source_GW"))
+        if draft.get("view") == "manual":
+            text = screenshot_advice_text(saved, view="manual")
+        else:
+            text = screenshot_advice_text(saved, source_GW=draft.get("source_GW"))
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
         LOGGER.error("Screenshot advice unavailable (%s)", type(error).__name__)
-        text = "Advice is temporarily unavailable for this screenshot squad. Send /confirm to retry."
+        text = "Advice is temporarily unavailable for this squad. Send /confirm to retry."
         advice_available = False
     else:
         advice_available = True
     await message.reply_text(
         text,
-        reply_markup=InlineKeyboardMarkup([[screenshot_button(draft, "Edit player", "edit")]]),
+        reply_markup=InlineKeyboardMarkup([[
+            screenshot_button(draft, "Edit player", "edit"),
+            screenshot_button(draft, "Transfer details", "finance"),
+        ]]),
     )
-    if advice_available and record_advice is not None:
+    if advice_available and record_advice is not None and draft.get("view") != "manual":
         await record_advice(draft["owner_id"])
 
 
@@ -550,12 +633,42 @@ async def screenshot_callback(update, context, *, run_dir, record_advice=None):
     draft = own_screenshot_draft(update, context)
     prefix = f"ss:{draft['draft_id']}:{draft['revision']}:" if draft else None
     if prefix is None or not isinstance(query.data, str) or not query.data.startswith(prefix):
-        await query.answer("That preview has expired. Use /edit or upload the screenshot again.")
+        await query.answer("That preview has expired. Use /select to reopen your squad.")
         return
     await query.answer()
     action = query.data[len(prefix):]
     if action == "edit":
         await show_screenshot_slots(message, draft)
+    elif action == "fix":
+        if pending := unresolved_slots(draft["players"]):
+            await prompt_screenshot_slot(message, draft, pending[0], fixing=True)
+    elif action == "restart":
+        close_screenshot_editor(draft)
+        draft["revision"] += 1
+        draft["restart_pending"] = True
+        await message.reply_text(
+            "Replace this draft with a new manual squad?",
+            reply_markup=InlineKeyboardMarkup([[
+                screenshot_button(draft, "Replace draft", "restart_confirm"),
+                screenshot_button(draft, "Keep draft", "cancel"),
+            ]]),
+        )
+    elif action == "restart_confirm" and draft.get("restart_pending"):
+        market = {"target_GW": draft["target_GW"], "players": draft["roster"]}
+        draft = make_squad_draft(update, market, blank_players(), view="manual")
+        context.user_data[DRAFT] = draft
+        await reply_screenshot_preview(message, draft)
+    elif action == "finance":
+        await show_transfer_details(message, draft)
+    elif action == "terms":
+        await prompt_transfer_details(message, context, draft, "transfer_terms")
+    elif action == "next_price":
+        if (slot := next_missing_price(draft)) is not None:
+            await prompt_transfer_details(message, context, draft, "selling_price", slot=slot)
+    elif match := re.fullmatch(r"price:([0-9]{1,2})", action):
+        slot = int(match[1])
+        if slot < len(draft["players"]) and draft["players"][slot]["fpl_player_id"] is not None:
+            await prompt_transfer_details(message, context, draft, "selling_price", slot=slot)
     elif action == "cancel":
         close_screenshot_editor(draft)
         draft["revision"] += 1
@@ -566,26 +679,52 @@ async def screenshot_callback(update, context, *, run_dir, record_advice=None):
     elif match := re.fullmatch(r"slot:([0-9]{1,2})", action):
         index = int(match[1])
         if index < len(draft["players"]):
-            row = draft["players"][index]
-            draft["revision"] += 1
-            draft["edit_slot"] = index
-            draft.pop("edit_candidates", None)
-            await message.reply_text(
-                f"Type a name or prefix for slot {index + 1} ({row['position']} · {screenshot_player_label(row)}).",
-                reply_markup=InlineKeyboardMarkup([[screenshot_button(draft, "Cancel", "cancel")]]),
-            )
+            await prompt_screenshot_slot(message, draft, index)
     elif match := re.fullmatch(r"pick:([0-9]+)", action):
         player_id = int(match[1])
         candidate = draft.get("edit_candidates", {}).get(player_id)
         if candidate is not None:
             index = draft["edit_slot"]
+            fixing = draft.get("fixing")
             if draft["players"][index]["fpl_player_id"] != player_id:
                 draft["players"][index] = {**candidate, "selling_price": None}
                 invalidate_screenshot(draft)
             else:
                 close_screenshot_editor(draft)
                 draft["revision"] += 1
-            await reply_screenshot_preview(message, draft)
+            pending = unresolved_slots(draft["players"])
+            if fixing and pending:
+                await prompt_screenshot_slot(message, draft, pending[0], fixing=True)
+            else:
+                await reply_screenshot_preview(message, draft)
+
+
+async def prompt_transfer_details(message, context, draft, command, *, slot=None, error=None):
+    close_screenshot_editor(draft)
+    # Keep the finance buttons usable while the reply is pending, including Back to squad.
+    details = error
+    if slot is not None:
+        draft["price_slot"] = slot
+        player = screenshot_player_label(draft["players"][slot])
+        details = f"Player: {player}" if error is None else f"Player: {player}\n{error}"
+    await ask_for_value(
+        message, context, command, draft_key=(draft["draft_id"], draft["revision"]), extra_text=details,
+    )
+
+
+async def apply_transfer_details(message, context, draft, command):
+    slot = draft.get("price_slot")
+    value = message.text or ""
+    try:
+        if command == "selling_price":
+            draft["players"][slot]["selling_price"] = parse_price(value)
+        else:
+            draft.update(parse_transfer_terms(value))
+    except ValueError as error:
+        await prompt_transfer_details(message, context, draft, command, slot=slot, error=str(error))
+        return
+    draft["confirmed"] = False
+    await show_transfer_details(message, draft)
 
 
 async def revise_screenshot(update, context, *, run_dir, field=None, record_advice=None):
@@ -595,7 +734,7 @@ async def revise_screenshot(update, context, *, run_dir, field=None, record_advi
     draft = own_screenshot_draft(update, context)
     if draft is None:
         if field:
-            await message.reply_text("Send your FPL pitch screenshot first.")
+            await message.reply_text("Send your FPL pitch screenshot or use /select first.")
         return
     if field == "confirm":
         recorder = None if getattr(update.effective_user, "is_bot", False) else record_advice
@@ -615,11 +754,8 @@ async def revise_screenshot(update, context, *, run_dir, field=None, record_advi
                 if row["fpl_player_id"] is not None and name_key(row["web_name"]) == name_key(name)
             ]
             if len(matches) != 1 or not price:
-                raise ValueError("Use /sell Player 5.5 with the name in the screenshot preview.")
-            value = tenths(price)
-            if value <= 0:
-                raise ValueError("Enter a positive selling price.")
-            matches[0]["selling_price"] = value
+                raise ValueError("Use /sell Player 5.5 with the name in your squad preview.")
+            matches[0]["selling_price"] = parse_price(price)
         else:
             value = " ".join(context.args) if field else message.text or ""
             if field == "budget":
@@ -656,6 +792,10 @@ async def handle_text(update, context, *, run_dir, commands):
         await message.reply_text("This prompt is no longer active. Open the command again and reply to its latest message.")
         return
 
+    if command in ("transfer_terms", "selling_price"):
+        await apply_transfer_details(message, context, draft, command)
+        return
+
     previous_args = context.args
     context.args = (message.text or "").split()
     try:
@@ -669,12 +809,13 @@ async def handle_text(update, context, *, run_dir, commands):
 
 async def report_connection(application: Application, *, config: BotConfig) -> None:
     commands = [
-        BotCommand("start", "Help and screenshot instructions"),
+        BotCommand("start", "Help and squad entry instructions"),
+        BotCommand("select", "Enter your squad manually or resume your draft"),
         BotCommand("player", "Look up stats by player name or ID"),
         BotCommand("rank", "Rank players by season, gameweek or expected points"),
         BotCommand("fixtures", "Look up a club's next three gameweeks"),
         BotCommand("table", "See the Premier League standings"),
-        BotCommand("edit", "Edit a player in your screenshot draft"),
+        BotCommand("edit", "Edit a player in your squad draft"),
         BotCommand("confirm", "Confirm your squad and get advice"),
         BotCommand("budget", "Set your available bank in millions"),
         BotCommand("free_transfers", "Set your number of free transfers"),
@@ -739,6 +880,7 @@ def build_application(config: BotConfig) -> Application:
         "fixtures": partial(fixtures, load_fixtures=load_fixtures),
     }
     application.add_handler(CommandHandler("start", start_handler))
+    application.add_handler(CommandHandler("select", partial(select_squad, run_dir=config.run_dir)))
     for command, callback in lookup_commands.items():
         application.add_handler(CommandHandler(command, callback))
     application.add_handler(CommandHandler("rank", partial(rank, load_stats=load_stats)))
