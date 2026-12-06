@@ -189,8 +189,9 @@ class ScreenshotDraftTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Unresolved", preview.await_args.args[0])
                 self.assertEqual(len(self.draft["players"]), 15)
                 self.assertIsNone(self.draft["players"][0]["fpl_player_id"])
+                self.assertFalse(any(item.callback_data.endswith(":confirm") for item in buttons(preview)))
                 await self.command("confirm")
-                await self.press(self.button(preview, "confirm"))
+                await self.press(bot.screenshot_button(self.draft, "Confirm", "confirm").callback_data)
                 self.assertEqual(self.advice_payloads, [])
 
                 revised, _ = await self.edit_player(preview, 0, "Reserve", 21)
