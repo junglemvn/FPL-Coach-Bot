@@ -30,6 +30,9 @@ from src.telegram_activity import record_activity
 from src.telegram_advice import latest_advice
 from src.telegram_fixtures import fixtures
 from src.telegram_prompts import ask_for_value, consume_value_reply
+from src.telegram_saved_squad import (
+    SavedSquadUnavailable, delete_squad, load_squad, restore_saved_players, save_squad, saved_player_ids,
+)
 from src.telegram_screenshot import (
     POSITIONS, SCREENSHOT_HINT, match_card_slots, name_key, read_screenshot, tenths, updates, validate_squad,
 )
@@ -45,6 +48,9 @@ LOGGER = logging.getLogger(__name__)
 MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
 TABLE_CACHE_SECONDS = 60
 DRAFT = "screenshot_squad"
+SAVED_MENU = "saved_squad_menu"
+SAVED_BUTTON_SECONDS = 15 * 60
+SAVED_RETRY = "Saved squads are temporarily unavailable. Try again in a moment."
 SCREENSHOT_EXAMPLE = "budget: 1m; free transfers: 2"
 FINANCIAL_COMMANDS = ("budget", "free_transfers", "sell")
 STATUS_LABELS = {
@@ -62,6 +68,8 @@ class BotConfig:
     manager_season: str | None = None
     advice_dir: Path = ROOT / "data/pipeline/telegram_advice"
     activity_database_url: str | None = field(default=None, repr=False)
+
+    saved_squad_database_url: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_environment(cls) -> "BotConfig":
@@ -97,8 +105,10 @@ class BotConfig:
         advice_dir_value = os.environ.get("FPL_TELEGRAM_ADVICE_DIR", "").strip()
         advice_dir = Path(advice_dir_value).expanduser().resolve() if advice_dir_value else cls.advice_dir
         activity_database_url = os.environ.get("FPL_TELEGRAM_ACTIVITY_DATABASE_URL", "").strip() or None
+        saved_squad_database_url = os.environ.get("FPL_TELEGRAM_SQUAD_DATABASE_URL", "").strip() or None
         return cls(token=token, allowed_user_id=allowed_user_id, run_dir=run_dir,
-                   manager_season=manager_season, advice_dir=advice_dir, activity_database_url=activity_database_url)
+                   manager_season=manager_season, advice_dir=advice_dir, activity_database_url=activity_database_url,
+                   saved_squad_database_url=saved_squad_database_url)
 
 
 def is_allowed(update: Update, allowed_user_id: int) -> bool:
@@ -122,7 +132,7 @@ async def track_activity(update: Update, _context: ContextTypes.DEFAULT_TYPE, *,
 
 
 async def start(
-    update: Update, _context: ContextTypes.DEFAULT_TYPE, *, allowed_user_id: int
+    update: Update, _context: ContextTypes.DEFAULT_TYPE, *, allowed_user_id: int, saved_squads_enabled: bool = False
 ) -> None:
     message = private_message(update)
     if message is None:
@@ -137,6 +147,8 @@ async def start(
         "Tap /player or /fixtures and reply to the prompt, or type /player Salah or /fixtures ARS in one message.\n"
         "Use /rank for points leaders or /table for the Premier League standings."
     )
+    if saved_squads_enabled:
+        text += "\n\nUse /saved to load or delete your saved squad. You can save your current squad after getting advice."
     if is_allowed(update, allowed_user_id):
         text += "\n\nUse /recommendation to see the verified saved FPL run."
     await message.reply_text(text)
@@ -146,6 +158,7 @@ def run_helper(module: str, *args: str, payload=None):
     environment = os.environ.copy()
     environment.pop("TELEGRAM_BOT_TOKEN", None)
     environment.pop("FPL_TELEGRAM_ACTIVITY_DATABASE_URL", None)
+    environment.pop("FPL_TELEGRAM_SQUAD_DATABASE_URL", None)
     environment.pop("MANAGER_DATABASE_URL", None)
     if module != "scripts.telegram_manager":
         environment.pop("FPL_TELEGRAM_DATABASE_URL", None)
@@ -334,6 +347,8 @@ def screenshot_preview(draft):
 def squad_source(view, source_GW):
     if view == "manual":
         return "Manual squad"
+    if view == "saved":
+        return "Saved squad"
     return "Screenshot squad" if source_GW is None else f"Screenshot GW{source_GW}"
 
 
@@ -354,7 +369,7 @@ def screenshot_button(draft, label, action):
     return InlineKeyboardButton(label, callback_data=f"ss:{draft['draft_id']}:{draft['revision']}:{action}")
 
 
-async def reply_screenshot_preview(message, draft, *, allow_restart=False):
+async def reply_screenshot_preview(message, draft, *, allow_restart=False, loaded_saved=False):
     pending = unresolved_slots(draft["players"])
     if pending:
         label = "Choose next player" if draft.get("view") == "manual" else (
@@ -370,7 +385,14 @@ async def reply_screenshot_preview(message, draft, *, allow_restart=False):
     ]
     if allow_restart:
         buttons.append([screenshot_button(draft, "Start new squad", "restart")])
-    await message.reply_text(screenshot_preview(draft), reply_markup=InlineKeyboardMarkup(buttons))
+    text = screenshot_preview(draft)
+    if loaded_saved:
+        if pending:
+            text += "\n\nSome saved players no longer fit the current roster. Choose replacements before getting advice."
+        else:
+            text += "\n\nReview your saved players before getting advice."
+        text += " Enter current selling prices, bank and free transfers for transfer advice."
+    await message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons))
 
 
 def next_missing_price(draft):
@@ -472,7 +494,7 @@ def make_squad_draft(update, market, players, *, view, source_GW=None):
     return {
         "players": players, "view": view, "source_GW": source_GW, "target_GW": market["target_GW"],
         "bank_tenths": None, "free_transfers": None, "confirmed": False,
-        "roster": market["players"], "draft_id": token_hex(8), "revision": 0,
+        "roster": market["players"], "season": market.get("season"), "draft_id": token_hex(8), "revision": 0,
         "owner_id": update.effective_user.id, "chat_id": update.effective_chat.id,
     }
 
@@ -504,6 +526,145 @@ def own_screenshot_draft(update, context):
             and draft["chat_id"] == update.effective_chat.id):
         return draft
     return None
+
+
+def valid_saved_season(season):
+    match = re.fullmatch(r"([0-9]{4})_([0-9]{4})", season) if isinstance(season, str) else None
+    return bool(match and 0 < int(match[1]) == int(match[2]) - 1)
+
+
+async def current_saved_market(run_dir):
+    market = await asyncio.to_thread(run_helper, "scripts.telegram_screenshot", "roster", str(run_dir))
+    if not valid_saved_season(market["season"]):
+        raise ValueError("The forecast run has an invalid season")
+    return market
+
+
+def saved_menu_button(menu, label, action):
+    return InlineKeyboardButton(label, callback_data=f"saved:{menu['token']}:{action}")
+
+
+def draft_identity(draft):
+    return (draft["draft_id"], draft["revision"]) if draft else None
+
+
+async def show_saved_squad(update, context, *, run_dir, database_url):
+    message = private_message(update)
+    user = update.effective_user
+    if message is None or getattr(user, "is_bot", False):
+        return
+    context.user_data.pop(SAVED_MENU, None)
+    try:
+        market = await current_saved_market(run_dir)
+        player_ids = await load_squad(database_url, user.id, market["season"])
+    except (SavedSquadUnavailable, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        await message.reply_text(SAVED_RETRY)
+        return
+    if player_ids is None:
+        await message.reply_text(
+            "You have no saved squad for this season. Send a screenshot or use /select, then get advice and tap Save squad."
+        )
+        return
+    menu = {
+        "token": token_hex(8), "expires_at": monotonic() + SAVED_BUTTON_SECONDS,
+        "user_id": user.id, "chat_id": update.effective_chat.id, "season": market["season"], "player_ids": player_ids,
+    }
+    await message.reply_text(
+        "You have a saved squad for this season.",
+        reply_markup=InlineKeyboardMarkup([[
+            saved_menu_button(menu, "Use saved squad", "use"),
+            saved_menu_button(menu, "Delete saved squad", "delete"),
+        ]]),
+    )
+    context.user_data[SAVED_MENU] = menu
+
+
+async def saved_squad_callback(update, context, *, run_dir, database_url):
+    query = update.callback_query
+    user = update.effective_user
+    chat = update.effective_chat
+    message = query.message
+    if not (chat and chat.type == ChatType.PRIVATE and user and not getattr(user, "is_bot", False)
+            and message and hasattr(message, "reply_text")):
+        await query.answer()
+        return
+    menu = context.user_data.get(SAVED_MENU)
+    prefix = f"saved:{menu['token']}:" if menu else None
+    if (not prefix or menu["user_id"] != user.id or menu["chat_id"] != chat.id
+            or monotonic() >= menu["expires_at"]
+            or not isinstance(query.data, str) or not query.data.startswith(prefix)):
+        await query.answer("This menu has expired. Use /saved to open it again.")
+        return
+    action = query.data[len(prefix):]
+    allowed_actions = {menu["confirm"], "cancel"} if "confirm" in menu else {"use", "delete"}
+    if action not in allowed_actions:
+        await query.answer()
+        return
+    context.user_data.pop(SAVED_MENU, None)
+    await query.answer()
+    draft = own_screenshot_draft(update, context)
+    if action == "cancel":
+        await message.reply_text("Cancelled. Use /saved to open the menu again.")
+        return
+    if action == "delete" or (action == "use" and draft is not None):
+        replacing = action == "use"
+        confirm = "replace" if replacing else "delete_confirm"
+        menu.update(token=token_hex(8), confirm=confirm, draft=draft_identity(draft))
+        await message.reply_text(
+            "Replace your current draft with the saved squad?" if replacing else "Delete your saved squad for this season?",
+            reply_markup=InlineKeyboardMarkup([[
+                saved_menu_button(menu, "Replace draft" if replacing else "Confirm deletion", confirm),
+                saved_menu_button(menu, "Cancel", "cancel"),
+            ]]),
+        )
+        context.user_data[SAVED_MENU] = menu
+        return
+    current_draft = draft_identity(draft)
+    if action == "replace" and menu["draft"] != current_draft:
+        await message.reply_text("Your draft changed. Use /saved to start again.")
+        return
+    try:
+        market = await current_saved_market(run_dir)
+        if market["season"] != menu["season"]:
+            await message.reply_text("The forecast season changed. Use /saved to start again.")
+            return
+        ids = await load_squad(database_url, user.id, menu["season"])
+        if ids != menu["player_ids"]:
+            await message.reply_text("Your saved squad changed. Use /saved to see the current squad.")
+            return
+        if action == "delete_confirm":
+            deleted = await delete_squad(database_url, user.id, menu["season"])
+            await message.reply_text("Saved squad deleted." if deleted else "You have no saved squad for this season.")
+            return
+        players = restore_saved_players(ids, market["players"])
+        if current_draft != draft_identity(own_screenshot_draft(update, context)):
+            await message.reply_text("Your draft changed. Use /saved to start again.")
+            return
+        market = {**market, "players": [row for row in market["players"] if row.get("removed") is not True]}
+        new_draft = make_squad_draft(update, market, players, view="saved")
+    except (SavedSquadUnavailable, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        await message.reply_text(f"{SAVED_RETRY} Use /saved to retry.")
+        return
+    context.user_data[DRAFT] = new_draft
+    await reply_screenshot_preview(message, new_draft, loaded_saved=True)
+
+
+async def save_confirmed_squad(query, message, draft, *, database_url):
+    offer = draft.get("save_offer")
+    if not offer or offer[0] != draft["revision"] or offer[1] <= monotonic() or not draft["confirmed"]:
+        await query.answer("This save button has expired. Use /confirm to get advice again.")
+        return
+    draft.pop("save_offer", None)
+    try:
+        await query.answer()
+        ids = saved_player_ids(draft["players"])
+        await save_squad(database_url, draft["owner_id"], draft["season"], ids)
+    except (SavedSquadUnavailable, ValueError, TelegramError):
+        if draft["revision"] == offer[0]:
+            draft["save_offer"] = offer
+        await message.reply_text(f"{SAVED_RETRY} Tap Save squad again to retry.")
+        return
+    await message.reply_text("Squad saved for this season. Use /saved to load or delete it.")
 
 
 def close_screenshot_editor(draft):
@@ -571,7 +732,7 @@ async def search_screenshot_players(message, draft, text):
     await message.reply_text(prompt, reply_markup=InlineKeyboardMarkup(buttons))
 
 
-async def confirm_screenshot(message, draft, *, run_dir, record_advice=None):
+async def confirm_screenshot(message, draft, *, run_dir, record_advice=None, saved_squads_enabled=False):
     players = draft["players"]
     try:
         if unresolved_slots(players):
@@ -589,6 +750,7 @@ async def confirm_screenshot(message, draft, *, run_dir, record_advice=None):
     close_screenshot_editor(draft)
     draft["revision"] += 1
     draft["confirmed"] = True
+    draft.pop("save_offer", None)
     payload = {
         key: draft[key] for key in ("target_GW", "bank_tenths", "free_transfers")
     }
@@ -599,8 +761,9 @@ async def confirm_screenshot(message, draft, *, run_dir, record_advice=None):
     try:
         saved = await asyncio.to_thread(run_helper, "scripts.telegram_screenshot", "advice", str(run_dir),
                                         payload=payload)
-        if draft.get("view") == "manual":
-            text = screenshot_advice_text(saved, view="manual")
+        view = draft.get("view")
+        if view in {"manual", "saved"}:
+            text = screenshot_advice_text(saved, view=view)
         else:
             text = screenshot_advice_text(saved, source_GW=draft.get("source_GW"))
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
@@ -609,18 +772,22 @@ async def confirm_screenshot(message, draft, *, run_dir, record_advice=None):
         advice_available = False
     else:
         advice_available = True
-    await message.reply_text(
-        text,
-        reply_markup=InlineKeyboardMarkup([[
-            screenshot_button(draft, "Edit player", "edit"),
-            screenshot_button(draft, "Transfer details", "finance"),
-        ]]),
-    )
-    if advice_available and record_advice is not None and draft.get("view") != "manual":
+    buttons = [[
+        screenshot_button(draft, "Edit player", "edit"),
+        screenshot_button(draft, "Transfer details", "finance"),
+    ]]
+    offer_save = advice_available and saved_squads_enabled and valid_saved_season(draft.get("season"))
+    if offer_save:
+        buttons.append([screenshot_button(draft, "Save squad", "save")])
+    revision = draft["revision"]
+    await message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons))
+    if offer_save:
+        draft["save_offer"] = (revision, monotonic() + SAVED_BUTTON_SECONDS)
+    if advice_available and record_advice is not None and draft.get("view") not in {"manual", "saved"}:
         await record_advice(draft["owner_id"])
 
 
-async def screenshot_callback(update, context, *, run_dir, record_advice=None):
+async def screenshot_callback(update, context, *, run_dir, record_advice=None, saved_squad_database_url=None):
     query = update.callback_query
     chat = update.effective_chat
     if query is None:
@@ -635,8 +802,14 @@ async def screenshot_callback(update, context, *, run_dir, record_advice=None):
     if prefix is None or not isinstance(query.data, str) or not query.data.startswith(prefix):
         await query.answer("That preview has expired. Use /select to reopen your squad.")
         return
-    await query.answer()
     action = query.data[len(prefix):]
+    if action == "save":
+        if saved_squad_database_url and not getattr(update.effective_user, "is_bot", False):
+            await save_confirmed_squad(query, message, draft, database_url=saved_squad_database_url)
+        else:
+            await query.answer()
+        return
+    await query.answer()
     if action == "edit":
         await show_screenshot_slots(message, draft)
     elif action == "fix":
@@ -654,7 +827,7 @@ async def screenshot_callback(update, context, *, run_dir, record_advice=None):
             ]]),
         )
     elif action == "restart_confirm" and draft.get("restart_pending"):
-        market = {"target_GW": draft["target_GW"], "players": draft["roster"]}
+        market = {"target_GW": draft["target_GW"], "players": draft["roster"], "season": draft.get("season")}
         draft = make_squad_draft(update, market, blank_players(), view="manual")
         context.user_data[DRAFT] = draft
         await reply_screenshot_preview(message, draft)
@@ -675,7 +848,10 @@ async def screenshot_callback(update, context, *, run_dir, record_advice=None):
         await reply_screenshot_preview(message, draft)
     elif action == "confirm":
         recorder = None if getattr(update.effective_user, "is_bot", False) else record_advice
-        await confirm_screenshot(message, draft, run_dir=run_dir, record_advice=recorder)
+        await confirm_screenshot(
+            message, draft, run_dir=run_dir, record_advice=recorder,
+            saved_squads_enabled=bool(saved_squad_database_url) and not getattr(update.effective_user, "is_bot", False),
+        )
     elif match := re.fullmatch(r"slot:([0-9]{1,2})", action):
         index = int(match[1])
         if index < len(draft["players"]):
@@ -727,7 +903,8 @@ async def apply_transfer_details(message, context, draft, command):
     await show_transfer_details(message, draft)
 
 
-async def revise_screenshot(update, context, *, run_dir, field=None, record_advice=None):
+async def revise_screenshot(update, context, *, run_dir, field=None, record_advice=None,
+                             saved_squad_database_url=None):
     message = private_message(update)
     if message is None:
         return
@@ -738,7 +915,10 @@ async def revise_screenshot(update, context, *, run_dir, field=None, record_advi
         return
     if field == "confirm":
         recorder = None if getattr(update.effective_user, "is_bot", False) else record_advice
-        await confirm_screenshot(message, draft, run_dir=run_dir, record_advice=recorder)
+        await confirm_screenshot(
+            message, draft, run_dir=run_dir, record_advice=recorder,
+            saved_squads_enabled=bool(saved_squad_database_url) and not getattr(update.effective_user, "is_bot", False),
+        )
         return
     if field == "edit":
         await show_screenshot_slots(message, draft)
@@ -783,7 +963,7 @@ async def handle_text(update, context, *, run_dir, commands):
     if message is None:
         return
     draft = own_screenshot_draft(update, context)
-    draft_key = (draft["draft_id"], draft["revision"]) if draft else None
+    draft_key = draft_identity(draft)
     command = consume_value_reply(message, context, draft_key=draft_key)
     if command is None:
         await revise_screenshot(update, context, run_dir=run_dir)
@@ -821,6 +1001,8 @@ async def report_connection(application: Application, *, config: BotConfig) -> N
         BotCommand("free_transfers", "Set your number of free transfers"),
         BotCommand("sell", "Correct a player's selling price"),
     ]
+    if config.saved_squad_database_url:
+        commands.append(BotCommand("saved", "Load or delete your saved squad"))
     if config.manager_season is not None:
         commands += [
             BotCommand("squad", "View your linked squad"),
@@ -874,13 +1056,21 @@ def build_application(config: BotConfig) -> Application:
         async def record_advice(user_id: int) -> None:
             application.create_task(record_activity(database_url, user_id, advice_received=True))
 
-    start_handler = partial(start, allowed_user_id=config.allowed_user_id)
+    squad_database_url = config.saved_squad_database_url
+    start_handler = partial(start, allowed_user_id=config.allowed_user_id, saved_squads_enabled=bool(squad_database_url))
     lookup_commands = {
         "player": partial(player, load_stats=load_stats),
         "fixtures": partial(fixtures, load_fixtures=load_fixtures),
     }
     application.add_handler(CommandHandler("start", start_handler))
     application.add_handler(CommandHandler("select", partial(select_squad, run_dir=config.run_dir)))
+    if squad_database_url:
+        application.add_handler(CommandHandler(
+            "saved", partial(show_saved_squad, run_dir=config.run_dir, database_url=squad_database_url),
+        ))
+        application.add_handler(CallbackQueryHandler(
+            partial(saved_squad_callback, run_dir=config.run_dir, database_url=squad_database_url), pattern=r"^saved:",
+        ))
     for command, callback in lookup_commands.items():
         application.add_handler(CommandHandler(command, callback))
     application.add_handler(CommandHandler("rank", partial(rank, load_stats=load_stats)))
@@ -897,12 +1087,16 @@ def build_application(config: BotConfig) -> Application:
     application.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE,
                                            partial(screenshot, run_dir=config.run_dir)))
     for command in ("confirm", "edit", *FINANCIAL_COMMANDS):
-        callback = partial(revise_screenshot, run_dir=config.run_dir, field=command, record_advice=record_advice)
+        callback = partial(
+            revise_screenshot, run_dir=config.run_dir, field=command, record_advice=record_advice,
+            saved_squad_database_url=squad_database_url,
+        )
         application.add_handler(CommandHandler(command, callback))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,
                                            partial(handle_text, run_dir=config.run_dir, commands=lookup_commands)))
     application.add_handler(CallbackQueryHandler(
-        partial(screenshot_callback, run_dir=config.run_dir, record_advice=record_advice), pattern=r"^ss:",
+        partial(screenshot_callback, run_dir=config.run_dir, record_advice=record_advice,
+                saved_squad_database_url=squad_database_url), pattern=r"^ss:",
     ))
     return application
 

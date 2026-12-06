@@ -1,0 +1,95 @@
+name: Staging Telegram saved squad check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: fpl-staging
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.11.4'
+
+      - name: Install the PostgreSQL client
+        run: python -m pip install 'psycopg[binary]==3.3.9'
+
+      - name: Check save, replace, load and delete, then roll back
+        env:
+          FPL_TELEGRAM_SQUAD_DATABASE_URL: ${{ secrets.FPL_TELEGRAM_SQUAD_DATABASE_URL }}
+        run: |
+          python - <<'PY'
+          import os
+          from contextlib import closing
+
+          import psycopg
+          from psycopg.conninfo import conninfo_to_dict
+
+          url = os.environ.get("FPL_TELEGRAM_SQUAD_DATABASE_URL", "").strip()
+          if not url:
+              raise SystemExit("Missing staging saved squad database secret.")
+
+          owner = 2**62
+          season = "2098_2099"
+          first = list(range(1, 16))
+          changed = [*first[:-1], 16]
+          stage = "connection"
+          try:
+              sslmode = conninfo_to_dict(url).get("sslmode")
+              if sslmode not in {"verify-ca", "verify-full"}:
+                  sslmode = "require"
+              with closing(psycopg.connect(url, sslmode=sslmode, connect_timeout=10)) as conn:
+                  stage = "role permissions"
+                  conn.execute("SET LOCAL statement_timeout = '5s'")
+                  role, table_access = conn.execute(
+                      "SELECT current_user, has_table_privilege(current_user, "
+                      "'fpl_telegram_squads.squads', 'SELECT, INSERT, UPDATE, DELETE')"
+                  ).fetchone()
+                  if role != "fpl_telegram_squad_store" or table_access:
+                      raise SystemExit("Unexpected role or direct table access.")
+
+                  def load(user, saved_season):
+                      return conn.execute(
+                          "SELECT fpl_telegram_squads.load_squad(%s, %s)", (user, saved_season)
+                      ).fetchone()[0]
+
+                  def save(picks):
+                      conn.execute(
+                          "SELECT fpl_telegram_squads.save_squad(%s, %s, %s::integer[])",
+                          (owner, season, picks),
+                      )
+
+                  stage = "save and replace"
+                  save(first)
+                  if load(owner, season) != first:
+                      raise SystemExit("Saved squad did not round-trip in slot order.")
+                  save(changed)
+                  if load(owner, season) != changed:
+                      raise SystemExit("Replacement did not round-trip.")
+
+                  stage = "owner and season separation"
+                  if load(owner + 1, season) is not None or load(owner, "2097_2098") is not None:
+                      raise SystemExit("A lookup returned a squad for a different key.")
+
+                  stage = "delete"
+                  deleted = conn.execute(
+                      "SELECT fpl_telegram_squads.delete_squad(%s, %s)", (owner, season)
+                  ).fetchone()[0]
+                  if not deleted or load(owner, season) is not None:
+                      raise SystemExit("Saved squad was not deleted.")
+                  stage = "rollback"
+                  conn.rollback()
+          except (psycopg.Error, ValueError) as exc:
+              raise SystemExit(
+                  f"Failed during {stage}: {type(exc).__name__}, SQLSTATE {getattr(exc, 'sqlstate', None) or 'unavailable'}"
+              ) from None
+
+          print("Staging saved squad check passed. Synthetic writes rolled back.")
+          PY
