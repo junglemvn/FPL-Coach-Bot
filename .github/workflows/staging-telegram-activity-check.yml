@@ -1,0 +1,67 @@
+name: Staging Telegram activity check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: fpl-staging
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.11.4'
+
+      - name: Install the PostgreSQL client
+        run: python -m pip install 'psycopg[binary]==3.3.9'
+
+      - name: Call the activity function and roll back
+        env:
+          FPL_TELEGRAM_ACTIVITY_DATABASE_URL: ${{ secrets.FPL_TELEGRAM_ACTIVITY_DATABASE_URL }}
+        run: |
+          python - <<'PY'
+          import os
+          from contextlib import closing
+
+          import psycopg
+          from psycopg.conninfo import conninfo_to_dict
+
+          url = os.environ.get("FPL_TELEGRAM_ACTIVITY_DATABASE_URL", "").strip()
+          if not url:
+              raise SystemExit("Missing staging activity writer secret.")
+
+          stage = "connection setup"
+          role = "fpl_telegram_activity_writer"
+          try:
+              sslmode = conninfo_to_dict(url).get("sslmode")
+              if sslmode not in {"verify-ca", "verify-full"}:
+                  sslmode = "require"
+
+              with closing(psycopg.connect(url, sslmode=sslmode, connect_timeout=5)) as conn:
+                  stage = "writer identity"
+                  conn.execute("SET LOCAL statement_timeout = '3s'")
+                  identities = conn.execute("SELECT session_user, current_user").fetchone()
+                  if identities != (role, role):
+                      raise SystemExit("Unexpected database login for staging activity.")
+
+                  stage = "activity function"
+                  conn.execute(
+                      "SELECT fpl_telegram_activity.record_activity(%s, %s)",
+                      (2**62, True),
+                  )
+                  stage = "rollback"
+                  conn.rollback()
+          except (psycopg.Error, ValueError) as error:
+              state = getattr(error, "sqlstate", None) or "unavailable"
+              raise SystemExit(
+                  f"Failed during {stage}: {type(error).__name__}, SQLSTATE {state}"
+              ) from None
+
+          print("Staging activity writer check passed. Synthetic write rolled back.")
+          PY
