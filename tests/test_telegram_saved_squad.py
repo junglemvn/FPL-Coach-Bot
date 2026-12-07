@@ -154,14 +154,33 @@ class SavedSquadHandlerTests(unittest.IsolatedAsyncioTestCase):
         await handler.callback(update, self.context)
         return update.effective_message.reply_text
 
-    async def press(self, data, *, user_id=OWNER, chat_type=ChatType.PRIVATE):
+    async def press(self, data, *, user_id=OWNER, chat_type=ChatType.PRIVATE, message=None, edit=False, edit_error=None):
         update = make_update(user_id=user_id)
         update.effective_chat.type = chat_type
-        update.callback_query = SimpleNamespace(message=update.message, data=data, answer=AsyncMock())
+        message = message or update.message
+        update.effective_message = message
+        update.callback_query = SimpleNamespace(
+            message=message, data=data, answer=AsyncMock(), edit_message_text=AsyncMock(side_effect=edit_error),
+        )
         update.message = None
         handler = next(h for h in self.handlers if isinstance(h, CallbackQueryHandler) and h.pattern.match(data))
         await handler.callback(update, self.context)
-        return update.effective_message.reply_text
+        if edit:
+            message.reply_text.assert_not_awaited()
+            return update.callback_query.edit_message_text
+        update.callback_query.edit_message_text.assert_not_awaited()
+        return message.reply_text
+
+    async def saved_card(self):
+        update = make_update(text="/saved")
+        response = await self.command("saved", update=update)
+        response.assert_awaited_once()
+        return response, response.return_value
+
+    def assert_delete_row(self, response):
+        rows = response.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual([button.text for button in rows[-1]], ["Delete saved squad"])
+        self.button(response, "Delete saved squad")
 
     def button(self, response, label):
         matches = [button.callback_data for button in buttons(response) if button.text == label]
@@ -224,20 +243,75 @@ class SavedSquadHandlerTests(unittest.IsolatedAsyncioTestCase):
         await self.press(bot.screenshot_button(draft, "Save squad", "save").callback_data)
         self.save.assert_not_awaited()
 
-    async def test_restore_replaces_only_after_approval_and_requires_fresh_advice_confirmation(self):
+    async def test_saved_directly_opens_a_preview_and_advice_requires_a_separate_click(self):
+        preview, card = await self.saved_card()
+
+        restored = self.context.user_data[bot.DRAFT]
+        self.assertEqual(saved_player_ids(restored["players"]), PLAYER_IDS)
+        self.assertFalse(restored["confirmed"])
+        self.assertIsNone(restored["bank_tenths"])
+        self.assertIsNone(restored["free_transfers"])
+        self.assertEqual([player["selling_price"] for player in restored["players"]], [None] * 15)
+        self.assert_delete_row(preview)
+        self.assertNotIn("Use saved squad", [button.text for button in buttons(preview)])
+        self.load.assert_awaited_once_with(DSN, OWNER, SEASON)
+        self.assertEqual([invocation.args[1] for invocation in self.helper.call_args_list], ["roster"])
+        card.reply_text.assert_not_awaited()
+
+        advice = await self.press(self.button(preview, "Get lineup advice"), message=card)
+
+        advice.assert_awaited_once()
+        self.assertEqual(advice.await_args.args[0], "Advice generated")
+        self.assertTrue(restored["confirmed"])
+        self.assertEqual(self.helper.call_args.args[1], "advice")
+        self.save.assert_not_awaited()
+
+    async def test_matching_draft_preserves_transfers_and_selling_prices(self):
+        draft = self.current_draft()
+        draft["players"].reverse()
+        draft["bank_tenths"] = 14
+        draft["free_transfers"] = 3
+        prices = list(range(51, 66))
+        for player, price in zip(draft["players"], prices):
+            player["selling_price"] = price
+
+        preview, _ = await self.saved_card()
+
+        self.assertIs(self.context.user_data[bot.DRAFT], draft)
+        self.assertEqual((draft["bank_tenths"], draft["free_transfers"]), (14, 3))
+        self.assertEqual([player["selling_price"] for player in draft["players"]], prices)
+        self.button(preview, "Get lineup advice")
+        self.assert_delete_row(preview)
+        self.assertEqual([invocation.args[1] for invocation in self.helper.call_args_list], ["roster"])
+
+    async def test_matching_ids_require_valid_players_in_the_current_roster(self):
+        draft = self.current_draft()
+        self.roster[0]["removed"] = True
+
+        prompt, _ = await self.saved_card()
+
+        self.assertIs(self.context.user_data[bot.DRAFT], draft)
+        self.assertEqual([button.text for button in buttons(prompt)], ["Replace draft", "Keep draft"])
+        self.assertEqual([invocation.args[1] for invocation in self.helper.call_args_list], ["roster"])
+
+    async def test_replace_edits_the_existing_card_and_refreshes_saved_squad_and_roster(self):
         prior = self.current_draft()
+        prior["players"][0]["fpl_player_id"] = 21
         prior_confirmation = bot.screenshot_button(prior, "Get lineup advice", "confirm").callback_data
-        menu = await self.command("saved")
-        use = self.button(menu, "Use saved squad")
-        replacement = await self.press(use)
+        prompt, card = await self.saved_card()
+        self.assertEqual([button.text for button in buttons(prompt)], ["Replace draft", "Keep draft"])
         self.assertIs(self.context.user_data[bot.DRAFT], prior)
         self.market["target_GW"] = 17
-        preview = await self.press(self.button(replacement, "Replace draft"))
-        restored = self.context.user_data[bot.DRAFT]
+        self.roster[0]["web_name"] = "Fresh Keeper"
 
+        preview = await self.press(self.button(prompt, "Replace draft"), message=card, edit=True)
+        preview.assert_awaited_once()
+        self.assert_delete_row(preview)
+        restored = self.context.user_data[bot.DRAFT]
         self.assertNotEqual(restored["draft_id"], prior["draft_id"])
         self.assertFalse(restored["confirmed"])
         self.assertEqual(restored["target_GW"], 17)
+        self.assertIn("Fresh Keeper", preview.await_args.args[0])
         self.assertIsNone(restored["bank_tenths"])
         self.assertIsNone(restored["free_transfers"])
         self.assertEqual([player["selling_price"] for player in restored["players"]], [None] * 15)
@@ -245,27 +319,98 @@ class SavedSquadHandlerTests(unittest.IsolatedAsyncioTestCase):
         await self.press(prior_confirmation)
         self.assertEqual([invocation.args[1] for invocation in self.helper.call_args_list], ["roster", "roster"])
 
-        await self.press(self.button(preview, "Get lineup advice"))
-        self.assertTrue(restored["confirmed"])
-        self.assertEqual(self.helper.call_args.args[1], "advice")
-        self.save.assert_not_awaited()
+    async def test_failed_replace_edit_preserves_the_working_draft(self):
+        prior = self.current_draft()
+        prior["players"][0]["fpl_player_id"] = 21
+        prompt, card = await self.saved_card()
 
-    async def test_delete_requires_own_private_confirmation(self):
-        menu = await self.command("saved")
-        confirmation = await self.press(self.button(menu, "Delete saved squad"))
-        delete = self.button(confirmation, "Confirm deletion")
-        self.delete.assert_not_awaited()
-        await self.press(delete, user_id=OWNER + 1)
-        await self.press(delete, chat_type=ChatType.GROUP)
-        self.delete.assert_not_awaited()
-        await self.press(delete)
-        await self.press(delete)
-        self.delete.assert_awaited_once_with(DSN, OWNER, SEASON)
+        with self.assertRaises(NetworkError):
+            await self.press(
+                self.button(prompt, "Replace draft"), message=card, edit=True,
+                edit_error=NetworkError("synthetic Telegram outage"),
+            )
 
-    async def test_season_change_invalidates_pending_use(self):
-        menu = await self.command("saved")
-        self.market["season"] = "2027_2028"
-        response = await self.press(self.button(menu, "Use saved squad"))
-        self.assertIn("season changed", response.await_args.args[0])
-        self.assertNotIn(bot.DRAFT, self.context.user_data)
+        self.assertIs(self.context.user_data[bot.DRAFT], prior)
+        card.reply_text.assert_not_awaited()
+
+    async def test_keep_edits_the_existing_card_without_changing_the_draft(self):
+        prior = self.current_draft()
+        prior["players"][0]["fpl_player_id"] = 21
+        prior["players"][0]["web_name"] = "Reserve Keeper"
+        prompt, card = await self.saved_card()
+
+        preview = await self.press(self.button(prompt, "Keep draft"), message=card, edit=True)
+
+        preview.assert_awaited_once()
+        self.assertIs(self.context.user_data[bot.DRAFT], prior)
+        self.assertEqual((prior["bank_tenths"], prior["free_transfers"]), (0, 0))
+        self.assertIn("Reserve Keeper", preview.await_args.args[0])
+        self.button(preview, "Get lineup advice")
+        self.assert_delete_row(preview)
         self.load.assert_awaited_once_with(DSN, OWNER, SEASON)
+        self.assertEqual([invocation.args[1] for invocation in self.helper.call_args_list], ["roster"])
+
+    async def test_delete_and_cancel_edit_the_card_and_leave_the_working_draft_intact(self):
+        preview, card = await self.saved_card()
+        draft = self.context.user_data[bot.DRAFT]
+        confirmation = await self.press(self.button(preview, "Delete saved squad"), message=card, edit=True)
+        confirmation.assert_awaited_once()
+        self.assertEqual([button.text for button in buttons(confirmation)], ["Delete", "Cancel"])
+
+        restored = await self.press(self.button(confirmation, "Cancel"), message=card, edit=True)
+
+        restored.assert_awaited_once()
+        self.assertEqual(restored.await_args.args[0], preview.await_args.args[0])
+        self.assert_delete_row(restored)
+        stale_delete = await self.press(self.button(confirmation, "Delete"), message=card, edit=True)
+        stale_delete.assert_not_awaited()
+        self.delete.assert_not_awaited()
+
+        confirmation = await self.press(self.button(restored, "Delete saved squad"), message=card, edit=True)
+        delete = self.button(confirmation, "Delete")
+        for restrictions in ({"user_id": OWNER + 1}, {"chat_type": ChatType.GROUP}):
+            unauthorized = await self.press(delete, message=card, edit=True, **restrictions)
+            unauthorized.assert_not_awaited()
+        self.delete.assert_not_awaited()
+
+        deleted = await self.press(delete, message=card, edit=True)
+        deleted.assert_awaited_once()
+        self.assertIn("deleted", deleted.await_args.args[0].lower())
+        self.assertEqual(buttons(deleted), [])
+        self.assertIs(self.context.user_data[bot.DRAFT], draft)
+        await self.press(delete, message=card, edit=True)
+        self.delete.assert_awaited_once_with(DSN, OWNER, SEASON)
+        self.assertTrue(all(invocation.args[1] == "roster" for invocation in self.helper.call_args_list))
+
+    async def test_expired_or_wrong_sender_cannot_replace_draft(self):
+        prior = self.current_draft()
+        prior["players"][0]["fpl_player_id"] = 21
+        prompt, card = await self.saved_card()
+        action = self.button(prompt, "Replace draft")
+        wrong_sender = await self.press(action, message=card, edit=True, user_id=OWNER + 1)
+        wrong_sender.assert_not_awaited()
+        with patch.object(bot, "monotonic", return_value=bot.monotonic() + bot.SAVED_BUTTON_SECONDS + 1):
+            expired = await self.press(action, message=card, edit=True)
+        expired.assert_not_awaited()
+        self.assertIs(self.context.user_data[bot.DRAFT], prior)
+        self.load.assert_awaited_once_with(DSN, OWNER, SEASON)
+
+    async def test_season_change_invalidates_pending_replace(self):
+        prior = self.current_draft()
+        prior["players"][0]["fpl_player_id"] = 21
+        prompt, card = await self.saved_card()
+        self.market["season"] = "2027_2028"
+        response = await self.press(self.button(prompt, "Replace draft"), message=card, edit=True)
+        self.assertIn("season changed", response.await_args.args[0])
+        self.assertIs(self.context.user_data[bot.DRAFT], prior)
+        self.load.assert_awaited_once_with(DSN, OWNER, SEASON)
+
+    async def test_changed_saved_squad_invalidates_pending_replace(self):
+        prior = self.current_draft()
+        prior["players"][0]["fpl_player_id"] = 21
+        prompt, card = await self.saved_card()
+        self.load.return_value = [22, *PLAYER_IDS[1:]]
+        response = await self.press(self.button(prompt, "Replace draft"), message=card, edit=True)
+        self.assertIn("saved squad changed", response.await_args.args[0])
+        self.assertIs(self.context.user_data[bot.DRAFT], prior)
+        self.assertEqual(self.load.await_args_list, [call(DSN, OWNER, SEASON)] * 2)

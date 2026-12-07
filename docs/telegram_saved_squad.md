@@ -1,12 +1,15 @@
 # Save a confirmed Telegram squad
 
 After the bot sends advice, tap **Save squad** to remember your confirmed 15
-players. Send `/saved` to reopen your current season's squad or delete it.
-Loading a saved squad opens a new draft for review. It does not confirm the
-lineup or replace a working draft without a choice. Players missing from the
-current roster, removed players, position changes and excess players from one
-club are flagged for repair. Bank, free transfers and selling prices start
-unknown. Use **Transfer details** to supply current values when needed.
+players. Send `/saved` to open your current season's squad card, then tap **Get
+lineup advice** after reviewing the 15 players. If your working draft already
+has the same players and remains valid for the current forecast, the bot keeps
+its financial details. If it differs, **Replace draft** and **Keep draft** let
+you choose on the same card. A newly opened saved draft starts with unknown
+finances. Players who are missing, removed, in a different position, or exceed
+the club limit are flagged for repair. Use **Transfer details** to enter
+current values when needed. **Delete saved squad** requires confirmation on the
+same card and keeps any open draft.
 
 The store keeps a Telegram user ID, season, 15 player IDs and an update time.
 It saves the user's confirmed squad even if the advice proposes a transfer.
@@ -44,11 +47,13 @@ advice with `/select` and screenshots.
 ## Telegram smoke test
 
 1. From a private chat, enter or upload a valid squad and receive advice. Tap
-   **Save squad** and confirm the bot acknowledges it. Use `/saved` and reopen
-   it. The same 15 player IDs should appear and financial inputs should be
-   unknown. Advice should appear only after a new confirmation.
-2. With a different draft open, initiate saved-squad loading and cancel it.
-   Confirm the working draft is still there. Try the expired replacement button.
+   **Save squad** and confirm the bot acknowledges it. Use `/saved` while the
+   same squad is open. It should open directly and keep entered financial
+   details. The advice should arrive only when you tap **Get lineup advice**.
+2. With a different draft open, use `/saved` and choose **Keep draft**. Confirm
+   the working draft is still there. Open `/saved` again and choose **Replace
+   draft**. The same message should update with the saved players, and the
+   replacement should have unknown bank, free transfers and prices.
 3. Restart the staging bot and verify `/saved` can still reopen the same squad.
    A second account should see its own saved squad or an empty state. From the
    first account, delete with confirmation and verify `/saved` is empty.
