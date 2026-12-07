@@ -314,7 +314,7 @@ def screenshot_player_label(row, *, manual=False):
     return row["web_name"][:40]
 
 
-def screenshot_preview(draft):
+def screenshot_preview(draft, *, show_finances=True, show_finance_hint=True):
     players = draft["players"]
     source = draft.get("source_GW")
     view = draft.get("view")
@@ -338,9 +338,10 @@ def screenshot_preview(draft):
     else:
         for pos, _ in POSITIONS:
             lines.append(f"{pos}: " + labels(row for row in players if row["position"] == pos))
-    lines.extend(["", transfer_details_summary(draft)])
-    if not transfer_details_complete(draft):
-        lines.append("Add transfer details to compare a transfer.")
+    if show_finances:
+        lines.extend(["", transfer_details_summary(draft)])
+        if show_finance_hint and not transfer_details_complete(draft):
+            lines.append("Add transfer details to compare a transfer.")
     return "\n".join(lines)
 
 
@@ -369,7 +370,7 @@ def screenshot_button(draft, label, action):
     return InlineKeyboardButton(label, callback_data=f"ss:{draft['draft_id']}:{draft['revision']}:{action}")
 
 
-async def reply_screenshot_preview(message, draft, *, allow_restart=False, loaded_saved=False):
+def screenshot_preview_buttons(draft, *, allow_restart=False):
     pending = unresolved_slots(draft["players"])
     if pending:
         label = "Choose next player" if draft.get("view") == "manual" else (
@@ -385,14 +386,12 @@ async def reply_screenshot_preview(message, draft, *, allow_restart=False, loade
     ]
     if allow_restart:
         buttons.append([screenshot_button(draft, "Start new squad", "restart")])
-    text = screenshot_preview(draft)
-    if loaded_saved:
-        if pending:
-            text += "\n\nSome saved players no longer fit the current roster. Choose replacements before getting advice."
-        else:
-            text += "\n\nReview your saved players before getting advice."
-        text += " Enter current selling prices, bank and free transfers for transfer advice."
-    await message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons))
+    return buttons
+
+
+async def reply_screenshot_preview(message, draft, *, allow_restart=False):
+    buttons = screenshot_preview_buttons(draft, allow_restart=allow_restart)
+    await message.reply_text(screenshot_preview(draft), reply_markup=InlineKeyboardMarkup(buttons))
 
 
 def next_missing_price(draft):
@@ -548,6 +547,33 @@ def draft_identity(draft):
     return (draft["draft_id"], draft["revision"]) if draft else None
 
 
+def saved_working_draft(update, market, player_ids):
+    players = restore_saved_players(player_ids, market["players"])
+    market = {**market, "players": [row for row in market["players"] if row.get("removed") is not True]}
+    return make_squad_draft(update, market, players, view="saved")
+
+
+def matches_saved_draft(draft, saved_draft):
+    if (draft["season"] != saved_draft["season"] or draft["target_GW"] != saved_draft["target_GW"]
+            or unresolved_slots(saved_draft["players"])):
+        return False
+    players = draft["players"]
+    verified_positions = {row["fpl_player_id"]: row["position"] for row in saved_draft["players"]}
+    return len(players) == 15 and {row["fpl_player_id"]: row["position"] for row in players} == verified_positions
+
+
+def saved_card_display(draft, menu):
+    text = screenshot_preview(draft, show_finance_hint=False)
+    if unresolved_slots(draft["players"]):
+        if draft.get("view") == "saved":
+            text += "\n\nSome saved players no longer fit the current roster. Choose replacements before getting advice."
+    elif not transfer_details_complete(draft):
+        text += "\n\nYou can get lineup advice now. Add current transfer details to compare moves."
+    buttons = screenshot_preview_buttons(draft)
+    buttons.append([saved_menu_button(menu, "Delete saved squad", "delete")])
+    return text, InlineKeyboardMarkup(buttons)
+
+
 async def show_saved_squad(update, context, *, run_dir, database_url):
     message = private_message(update)
     user = update.effective_user
@@ -557,10 +583,11 @@ async def show_saved_squad(update, context, *, run_dir, database_url):
     try:
         market = await current_saved_market(run_dir)
         player_ids = await load_squad(database_url, user.id, market["season"])
+        saved_draft = saved_working_draft(update, market, player_ids) if player_ids is not None else None
     except (SavedSquadUnavailable, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         await message.reply_text(SAVED_RETRY)
         return
-    if player_ids is None:
+    if saved_draft is None:
         await message.reply_text(
             "You have no saved squad for this season. Send a screenshot or use /select, then get advice and tap Save squad."
         )
@@ -569,18 +596,29 @@ async def show_saved_squad(update, context, *, run_dir, database_url):
         "token": token_hex(8), "expires_at": monotonic() + SAVED_BUTTON_SECONDS,
         "user_id": user.id, "chat_id": update.effective_chat.id, "season": market["season"], "player_ids": player_ids,
     }
-    await message.reply_text(
-        "You have a saved squad for this season.",
-        reply_markup=InlineKeyboardMarkup([[
-            saved_menu_button(menu, "Use saved squad", "use"),
-            saved_menu_button(menu, "Delete saved squad", "delete"),
-        ]]),
-    )
+    draft = own_screenshot_draft(update, context)
+    if draft is not None and not matches_saved_draft(draft, saved_draft):
+        menu.update(stage="replace", draft=draft_identity(draft))
+        text = screenshot_preview(saved_draft, show_finances=False) + "\n\nReplace your current draft?"
+        markup = InlineKeyboardMarkup([[
+            saved_menu_button(menu, "Replace draft", "replace"),
+            saved_menu_button(menu, "Keep draft", "keep"),
+        ]])
+    else:
+        if draft is None:
+            draft = saved_draft
+        menu["stage"] = "card"
+        text, markup = saved_card_display(draft, menu)
+    await message.reply_text(text, reply_markup=markup)
+    if draft is saved_draft:
+        context.user_data[DRAFT] = draft
     context.user_data[SAVED_MENU] = menu
 
 
 async def saved_squad_callback(update, context, *, run_dir, database_url):
     query = update.callback_query
+    if query is None:
+        return
     user = update.effective_user
     chat = update.effective_chat
     message = query.message
@@ -596,57 +634,62 @@ async def saved_squad_callback(update, context, *, run_dir, database_url):
         await query.answer("This menu has expired. Use /saved to open it again.")
         return
     action = query.data[len(prefix):]
-    allowed_actions = {menu["confirm"], "cancel"} if "confirm" in menu else {"use", "delete"}
-    if action not in allowed_actions:
+    allowed_actions = {"replace": {"replace", "keep"}, "card": {"delete"}, "delete": {"delete_confirm", "cancel"}}
+    if action not in allowed_actions[menu["stage"]]:
         await query.answer()
         return
     context.user_data.pop(SAVED_MENU, None)
     await query.answer()
-    draft = own_screenshot_draft(update, context)
-    if action == "cancel":
-        await message.reply_text("Cancelled. Use /saved to open the menu again.")
-        return
-    if action == "delete" or (action == "use" and draft is not None):
-        replacing = action == "use"
-        confirm = "replace" if replacing else "delete_confirm"
-        menu.update(token=token_hex(8), confirm=confirm, draft=draft_identity(draft))
-        await message.reply_text(
-            "Replace your current draft with the saved squad?" if replacing else "Delete your saved squad for this season?",
+    if action == "delete":
+        menu.update(token=token_hex(8), stage="delete")
+        await query.edit_message_text(
+            "Delete your saved squad for this season?",
             reply_markup=InlineKeyboardMarkup([[
-                saved_menu_button(menu, "Replace draft" if replacing else "Confirm deletion", confirm),
+                saved_menu_button(menu, "Delete", "delete_confirm"),
                 saved_menu_button(menu, "Cancel", "cancel"),
             ]]),
         )
         context.user_data[SAVED_MENU] = menu
         return
-    current_draft = draft_identity(draft)
-    if action == "replace" and menu["draft"] != current_draft:
-        await message.reply_text("Your draft changed. Use /saved to start again.")
-        return
-    try:
-        market = await current_saved_market(run_dir)
-        if market["season"] != menu["season"]:
-            await message.reply_text("The forecast season changed. Use /saved to start again.")
+
+    draft = own_screenshot_draft(update, context)
+    if action in {"keep", "cancel"}:
+        if draft is None:
+            await query.edit_message_text(
+                "Deletion cancelled." if action == "cancel" else "There is no active draft. Use /saved to open your saved squad."
+            )
             return
-        ids = await load_squad(database_url, user.id, menu["season"])
-        if ids != menu["player_ids"]:
-            await message.reply_text("Your saved squad changed. Use /saved to see the current squad.")
+    else:
+        if action == "replace" and menu["draft"] != draft_identity(draft):
+            await query.edit_message_text("Your draft changed. Use /saved to start again.")
             return
-        if action == "delete_confirm":
-            deleted = await delete_squad(database_url, user.id, menu["season"])
-            await message.reply_text("Saved squad deleted." if deleted else "You have no saved squad for this season.")
+        try:
+            market = await current_saved_market(run_dir)
+            if market["season"] != menu["season"]:
+                await query.edit_message_text("The forecast season changed. Use /saved to start again.")
+                return
+            ids = await load_squad(database_url, user.id, menu["season"])
+            if ids != menu["player_ids"]:
+                await query.edit_message_text("Your saved squad changed. Use /saved to see the current squad.")
+                return
+            if action == "delete_confirm":
+                deleted = await delete_squad(database_url, user.id, menu["season"])
+                await query.edit_message_text("Saved squad deleted." if deleted else "You have no saved squad for this season.")
+                return
+            if menu["draft"] != draft_identity(own_screenshot_draft(update, context)):
+                await query.edit_message_text("Your draft changed. Use /saved to start again.")
+                return
+            draft = saved_working_draft(update, market, ids)
+        except (SavedSquadUnavailable, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            await query.edit_message_text(SAVED_RETRY)
             return
-        players = restore_saved_players(ids, market["players"])
-        if current_draft != draft_identity(own_screenshot_draft(update, context)):
-            await message.reply_text("Your draft changed. Use /saved to start again.")
-            return
-        market = {**market, "players": [row for row in market["players"] if row.get("removed") is not True]}
-        new_draft = make_squad_draft(update, market, players, view="saved")
-    except (SavedSquadUnavailable, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        await message.reply_text(f"{SAVED_RETRY} Use /saved to retry.")
-        return
-    context.user_data[DRAFT] = new_draft
-    await reply_screenshot_preview(message, new_draft, loaded_saved=True)
+
+    menu.update(token=token_hex(8), stage="card")
+    text, markup = saved_card_display(draft, menu)
+    await query.edit_message_text(text, reply_markup=markup)
+    if action == "replace":
+        context.user_data[DRAFT] = draft
+    context.user_data[SAVED_MENU] = menu
 
 
 async def save_confirmed_squad(query, message, draft, *, database_url):
