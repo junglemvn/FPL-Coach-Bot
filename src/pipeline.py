@@ -57,6 +57,7 @@ class Options:
     solver_time_limit: float
     capture_id: str | None = None
     manager_backend: str = "file"
+    banked_free_transfers: bool = False
 
     @property
     def checks_current_deadline(self):
@@ -86,7 +87,7 @@ def options_for(root, args, defaults):
         manager_id=args.manager_id, require_history_through=required, preview=args.preview,
         replay=args.replay, dry_run=args.dry_run, allow_incumbent=args.allow_incumbent,
         solver_time_limit=choose("solver_time_limit"), capture_id=args.capture_id,
-        manager_backend=args.manager_backend,
+        manager_backend=args.manager_backend, banked_free_transfers=args.banked_free_transfers,
     )
 
 
@@ -98,6 +99,7 @@ def preflight(options, args, audit):
     audit.require(stage, "run scope",
                   options.season == SEASON and 2 <= week <= FINAL_WEEK and options.horizon == HORIZON
                   and options.selection in {"fresh", "manage"} and options.mode in {"offline", "live", "postgres"}
+                  and (not options.banked_free_transfers or options.selection == "manage")
                   and options.policy in VARIANTS and math.isfinite(options.solver_time_limit)
                   and options.solver_time_limit > 0,
                   {"season": SEASON, "target_week_min": 2, "target_week_max": FINAL_WEEK, "horizon": HORIZON},
@@ -186,7 +188,8 @@ def select(options, origin, forecast, state, audit):
         held, hold_stages = solve_origin(*solver_input, hold_only=True, time_limit=options.solver_time_limit)
         audit.require("G", "hold solve", held is not None and all(s["status"] in {0, 1} for s in hold_stages),
                       "Feasible hold alternative", hold_stages, "No acceptable hold alternative", 4)
-    chosen, stages = solve_origin(*solver_input, time_limit=options.solver_time_limit)
+    chosen, stages = solve_origin(*solver_input, time_limit=options.solver_time_limit,
+                                  banked_free_transfers=options.banked_free_transfers)
     audit.require("G", "policy solve", chosen is not None and all(s["status"] in {0, 1} for s in stages),
                   "Feasible policy selection", stages, "No acceptable selection for the candidate pool", 4)
     if held is not None and chosen.expected_points + POINT_TOLERANCE < held.expected_points:
@@ -196,13 +199,15 @@ def select(options, origin, forecast, state, audit):
     solved = solver_optimal(stages) and (held is None or solver_optimal(hold_stages))
     result = {
         "horizon_GWs": list(origin.weeks), "target_GW": origin.week, "policy": options.policy,
+        "banked_free_transfers": options.banked_free_transfers,
         "solver_status": "optimal" if solved else "feasible incumbent",
         "solver_gap": stages[0]["gap"], "solver_bound": stages[0]["bound"],
         "solver_stages": stages, "hold_solver_stages": hold_stages,
         "action": "initial squad" if before is None else ("transfer" if chosen.incoming else "hold"),
         **describe_decision(chosen, origin.week),
     }
-    validate_selection(audit, chosen.lineup, origin.roster, forecast, before, chosen.state, result)
+    validate_selection(audit, chosen.lineup, origin.roster, forecast, before, chosen.state, result,
+                       banked_free_transfers=options.banked_free_transfers)
     if held is not None:
         alternative = {**describe_decision(held, origin.week), "policy": options.policy,
                        "target_GW": origin.week, "horizon_GWs": list(origin.weeks)}
@@ -482,6 +487,9 @@ def verify_run(run_dir):
                   and recommended["target_GW"] == cfg["gameweek"]
                   and recommended["selection_mode"] == cfg["selection"]
                   and recommended["policy"] == cfg["policy"]
+                  and type(options.banked_free_transfers) is bool
+                  and recommended.get("banked_free_transfers", False) is options.banked_free_transfers
+                  and (not options.banked_free_transfers or options.selection == "manage")
                   and recommended["horizon_GWs"] == list(origin.weeks)
                   and recommended["recommendation_type"] == manifest["recommendation_type"] == expected_type
                   and recommended["retrospective_publication_assumption"]
@@ -559,7 +567,7 @@ def verify_run(run_dir):
                   squad.fpl_player_id.tolist(), [p["fpl_player_id"] for p in recommended["squad"]],
                   "Published squad differs from its CSV")
     validate_selection(audit, lineups, origin.roster, forecast, before.holdings if before else None,
-                       proposed.holdings, recommended)
+                       proposed.holdings, recommended, banked_free_transfers=options.banked_free_transfers)
     if before:
         from .fpl_manager import ManagerState
 

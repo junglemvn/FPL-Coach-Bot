@@ -141,7 +141,8 @@ def writable_destination(path):
         raise PipelineError("A", f"Cannot write run artifacts under {path}", 5)
 
 
-def validate_selection(audit, lineups, roster, forecast, before, proposed, recommendation, *, hold=False):
+def validate_selection(audit, lineups, roster, forecast, before, proposed, recommendation, *,
+                       hold=False, banked_free_transfers=False):
     """Verify exported lineups, forecasts and funding using the dated inputs."""
     import numpy as np
 
@@ -170,10 +171,13 @@ def validate_selection(audit, lineups, roster, forecast, before, proposed, recom
         "transfer_hits": 0,
     }
     observed = {key: recommendation[key] for key in funding}
+    limit = 0
+    if before is not None and not hold:
+        limit = before.free_transfers if banked_free_transfers else min(1, before.free_transfers)
     legal = (len(picked) == len(proposed.purchases) == 15 and bank >= 0
              and bank == proposed.bank and free == proposed.free_transfers
              and expected_purchases == new and bool(market.loc[incoming, "selection_allowed"].all())
-             and (before is None or moves == len(outgoing) <= min(1, before.free_transfers))
+             and (before is None or moves == len(outgoing) <= limit)
              and (not hold or (before is not None and moves == 0)))
     audit.require("G", f"{check_name} funding and transfers", legal and funding == observed,
                   funding, observed, "Illegal purchases, funding or transfer-state transition", 4)
