@@ -47,7 +47,8 @@ def legal_formation(positions):
     )
 
 
-def _decision_inputs(roster, forecast, source, state, week, hold_only, selling_prices):
+def _decision_inputs(roster, forecast, source, state, week, hold_only, selling_prices,
+                     *, banked_free_transfers=False):
     rows = roster.sort_values("fpl_player_id").set_index("fpl_player_id", verify_integrity=True)
     if rows.empty or not rows.position.isin(POSITION_COUNTS).all():
         raise ValueError("Forecast roster has invalid positions")
@@ -92,7 +93,9 @@ def _decision_inputs(roster, forecast, source, state, week, hold_only, selling_p
                 elif not hold_only:
                     raise ValueError("Transfer advice requires known purchase or selling prices")
         budget = state.bank + spend.loc[rows.owned].sum()
-        transfer_limit = 0 if hold_only else min(1, state.free_transfers)
+        transfer_limit = state.free_transfers if banked_free_transfers else min(1, state.free_transfers)
+        if hold_only:
+            transfer_limit = 0
 
     return rows, weekly, ownership, spend.to_numpy(), int(budget), transfer_limit
 
@@ -234,16 +237,27 @@ def _check_lineups(lineup, variant):
 
 
 def solve_origin(roster, forecast, source, week, variant, state=None, hold_only=False,
-                 time_limit=30, *, selling_prices=None):
-    """Return a legal origin decision and its new immutable manager state."""
+                 time_limit=30, *, selling_prices=None, banked_free_transfers=False,
+                 event_weights=None):
+    """Return a legal decision with an optionally weighted horizon objective."""
     rows, weekly, ownership, spend, budget, limit = _decision_inputs(
         roster, forecast, source, state, week, hold_only, selling_prices,
+        banked_free_transfers=banked_free_transfers,
     )
     problem = _problem(rows, weekly, spend, budget, limit, variant)
+    _, _, _, _, vectors, xi, captain = problem
+    weights = None
+    if event_weights is not None:
+        weights = np.asarray(event_weights, dtype=float)
+        if (weights.ndim != 1 or len(weights) < len(weekly.columns)
+                or not np.isfinite(weights).all() or not (weights > 0).all()):
+            raise ValueError("Event weights must be positive and finite and cover the forecast horizon")
+        weights = weights[:len(weekly.columns)]
+        vectors[0][xi] *= weights[:, None]
+        vectors[0][captain] *= weights[:, None]
     solution, stages = _optimise(problem, state is None, hold_only, time_limit)
     if solution is None:
         return None, stages
-    _, _, _, _, vectors, xi, captain = problem
     squad = solution[:len(rows)]
     owned_ids = set(ownership)
     picked = set(rows.index[squad])
@@ -267,7 +281,11 @@ def solve_origin(roster, forecast, source, week, variant, state=None, hold_only=
     lineup["points_with_captain"] = lineup.expected_points * (
         lineup.is_starter.astype(int) + lineup.is_captain.astype(int)
     )
-    expected = float(lineup.points_with_captain.sum())
+    if weights is None:
+        expected = float(lineup.points_with_captain.sum())
+    else:
+        weekly_totals = lineup.groupby("GW").points_with_captain.sum().to_numpy()
+        expected = float(weekly_totals @ weights)
     if not np.isclose(expected, -(vectors[0] @ solution), atol=1e-7, rtol=0):
         raise ValueError("Horizon objective disagrees with selected lineups")
     current = float(lineup.loc[lineup.GW.eq(week), "points_with_captain"].sum())

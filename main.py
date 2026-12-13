@@ -26,6 +26,8 @@ def parse_args(argv=None):
         entry.add_argument("--manager-backend", choices=("file", "postgres"), default="file")
         entry.add_argument("--manager-id")
         entry.add_argument("--policy", choices=("max_expected", "defender_diversified"))
+        entry.add_argument("--banked-free-transfers", action="store_true",
+                           help="In manage mode, search bundles using all available free transfers")
         entry.add_argument("--require-history-through", type=int)
         scope = entry.add_mutually_exclusive_group()
         scope.add_argument("--preview", action="store_true")
